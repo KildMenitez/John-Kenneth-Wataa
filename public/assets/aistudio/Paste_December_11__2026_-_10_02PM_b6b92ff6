@@ -1,0 +1,2432 @@
+import com.sun.net.httpserver.Headers;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpHandler;
+import com.sun.net.httpserver.HttpServer;
+
+import java.awt.Desktop;
+import java.io.*;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
+import java.net.URI;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
+import java.util.concurrent.Executors;
+
+public class JKWaterWebServer {
+
+    private static final int PORT = 8080;
+    private static final double PRICE = 20.0;
+    private static final String DATA_FILE = "jk_station_web_data.ser";
+
+    private static final DateTimeFormatter DATE_FMT = DateTimeFormatter.ofPattern("M/d/yyyy");
+    private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("hh:mm a");
+    private static final DateTimeFormatter DATETIME_FMT = DateTimeFormatter.ofPattern("M/d/yyyy, hh:mm a");
+
+    private static StationData data;
+    private static long revision = 1L;
+
+    public static void main(String[] args) throws Exception {
+        loadData();
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", PORT), 0);
+        server.createContext("/", new PageHandler());
+        server.createContext("/api/rev", new RevHandler());
+        server.createContext("/api/state", new StateHandler());
+        server.createContext("/api/login", new LoginHandler());
+        server.createContext("/api/register", new RegisterHandler());
+        server.createContext("/api/pos/sale", new PosSaleHandler());
+        server.createContext("/api/orders/place", new PlaceOrderHandler());
+        server.createContext("/api/orders/status", new OrderStatusHandler());
+        server.createContext("/api/customers/delete", new DeleteCustomerHandler());
+        server.createContext("/api/profile/update", new ProfileUpdateHandler());
+        server.createContext("/api/profile/password", new PasswordChangeHandler());
+        server.createContext("/api/profile/theme", new ThemeChangeHandler());
+        server.createContext("/api/johnken", new JohnKenHandler());
+        server.createContext("/api/export/excel", new ExportExcelHandler());
+        server.createContext("/api/export/notepad", new ExportNotepadHandler());
+        server.createContext("/api/export/customer", new ExportCustomerHandler());
+        server.setExecutor(Executors.newCachedThreadPool());
+        server.start();
+
+        System.out.println("====================================================");
+        System.out.println(" John-Kenneth Water Refilling Station (Java Server) ");
+        System.out.println(" Local:   http://localhost:" + PORT);
+        printNetworkUrls();
+        System.out.println("====================================================");
+
+        try {
+            if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
+                Desktop.getDesktop().browse(new URI("http://localhost:" + PORT));
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private static void printNetworkUrls() {
+        try {
+            Enumeration<NetworkInterface> nets = NetworkInterface.getNetworkInterfaces();
+            while (nets.hasMoreElements()) {
+                NetworkInterface net = nets.nextElement();
+                if (!net.isUp() || net.isLoopback() || net.isVirtual()) continue;
+                Enumeration<InetAddress> addrs = net.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
+                        System.out.println(" Network: http://" + addr.getHostAddress() + ":" + PORT);
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    // =========================================================================
+    // DATA MODELS & PERSISTENCE
+    // =========================================================================
+    static class StationData implements Serializable {
+        private static final long serialVersionUID = 1L;
+        double lifetimeSales = 0;
+        double lifetimeRefills = 0;
+        List<CustomerRecord> activeCustomers = new ArrayList<CustomerRecord>();
+        List<HistoryEntry> history = new ArrayList<HistoryEntry>();
+        List<OnlineOrder> customerOrders = new ArrayList<OnlineOrder>();
+        List<CustomerAccount> customerAccounts = new ArrayList<CustomerAccount>();
+    }
+
+    static class CustomerAccount implements Serializable {
+        private static final long serialVersionUID = 1L;
+        String fullName, username, gmail, phone, address, password, theme;
+
+        CustomerAccount(String fullName, String username, String gmail, String phone, String address, String password, String theme) {
+            this.fullName = fullName;
+            this.username = username;
+            this.gmail = gmail;
+            this.phone = phone;
+            this.address = address;
+            this.password = password;
+            this.theme = theme;
+        }
+    }
+
+    static class CustomerRecord implements Serializable {
+        private static final long serialVersionUID = 1L;
+        String name, date, time, dateTime;
+        int roundCount, slimCount;
+        double totalAmountSpent, totalCashTendered, totalChangeReceived;
+    }
+
+    static class HistoryEntry implements Serializable {
+        private static final long serialVersionUID = 1L;
+        String name, status, note, date, time, dateTime;
+        int items, roundQty, slimQty;
+        double total;
+    }
+
+    static class OnlineOrder implements Serializable {
+        private static final long serialVersionUID = 1L;
+        String id, customerName, customerUsername, phone, address, fulfillment, paymentMethod, note, status;
+        String date, time, dateTime, completedAt;
+        int roundQty, slimQty, items;
+        double total;
+        long timestamp;
+    }
+
+    private static synchronized void loadData() {
+        File f = new File(DATA_FILE);
+        if (f.exists()) {
+            ObjectInputStream ois = null;
+            try {
+                ois = new ObjectInputStream(new FileInputStream(f));
+                Object obj = ois.readObject();
+                if (obj instanceof StationData) {
+                    data = (StationData) obj;
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (ois != null) {
+                    try { ois.close(); } catch (IOException ignored) {}
+                }
+            }
+        }
+        if (data == null) {
+            data = new StationData();
+        }
+        if (data.customerAccounts.isEmpty()) {
+            data.customerAccounts.add(new CustomerAccount(
+                    "Juan", "customer", "customer@gmail.com",
+                    "09171234567", "Sample Street, Barangay 1", "1234", "light"
+            ));
+            saveData();
+        }
+    }
+
+    private static synchronized void saveData() {
+        revision++;
+        ObjectOutputStream oos = null;
+        try {
+            oos = new ObjectOutputStream(new FileOutputStream(DATA_FILE));
+            oos.writeObject(data);
+        } catch (Exception ex) {
+            ex.printStackTrace();
+        } finally {
+            if (oos != null) {
+                try { oos.close(); } catch (IOException ignored) {}
+            }
+        }
+    }
+
+    private static synchronized void recordTransactionToStation(String name, int roundUnits, int slimUnits, double cash, String note) {
+        int items = roundUnits + slimUnits;
+        double total = items * PRICE;
+        double changeValue = cash >= total ? cash - total : 0;
+
+        LocalDateTime now = LocalDateTime.now();
+        String dateStr = now.format(DATE_FMT);
+        String timeStr = now.format(TIME_FMT);
+        String dateTimeStr = now.format(DATETIME_FMT);
+
+        CustomerRecord c = null;
+        for (CustomerRecord cr : data.activeCustomers) {
+            if (cr.name.equalsIgnoreCase(name)) {
+                c = cr;
+                break;
+            }
+        }
+        if (c == null) {
+            c = new CustomerRecord();
+            c.name = name;
+            data.activeCustomers.add(c);
+        }
+
+        c.roundCount += roundUnits;
+        c.slimCount += slimUnits;
+        c.totalAmountSpent += total;
+        c.totalCashTendered += cash;
+        c.totalChangeReceived += changeValue;
+        c.date = dateStr;
+        c.time = timeStr;
+        c.dateTime = dateTimeStr;
+
+        data.lifetimeSales = Math.round((data.lifetimeSales + total) * 100.0) / 100.0;
+        data.lifetimeRefills = Math.round((data.lifetimeRefills + items) * 100.0) / 100.0;
+
+        HistoryEntry h = new HistoryEntry();
+        h.name = name;
+        h.items = items;
+        h.roundQty = roundUnits;
+        h.slimQty = slimUnits;
+        h.total = total;
+        h.status = "Paid";
+        h.note = note;
+        h.date = dateStr;
+        h.time = timeStr;
+        h.dateTime = dateTimeStr;
+        data.history.add(0, h);
+    }
+
+    private static CustomerAccount findAccountByUsername(String username) {
+        if (username == null || username.isEmpty()) return null;
+        for (CustomerAccount a : data.customerAccounts) {
+            if (a.username.equalsIgnoreCase(username)) return a;
+        }
+        return null;
+    }
+
+    // =========================================================================
+    // HTTP HANDLERS (REST API + FRONTEND)
+    // =========================================================================
+    static class PageHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange ex) throws IOException {
+            if (!"GET".equalsIgnoreCase(ex.getRequestMethod())) {
+                sendText(ex, 405, "text/plain", "Method Not Allowed");
+                return;
+            }
+            sendText(ex, 200, "text/html; charset=UTF-8", getFrontendHtml());
+        }
+    }
+
+    static class RevHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange ex) throws IOException {
+            long r;
+            synchronized (JKWaterWebServer.class) {
+                r = revision;
+            }
+            sendJson(ex, 200, "{\"rev\":" + r + "}");
+        }
+    }
+
+    static class StateHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange ex) throws IOException {
+            Map<String, String> query = parseQuery(ex.getRequestURI().getRawQuery());
+            String username = query.get("username");
+            String json;
+            synchronized (JKWaterWebServer.class) {
+                json = buildStateJson(username);
+            }
+            sendJson(ex, 200, json);
+        }
+    }
+
+    static class LoginHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange ex) throws IOException {
+            if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) { sendJson(ex, 405, errorJson("Method not allowed")); return; }
+            Map<String, Object> body = parseJsonBody(ex);
+            String identifier = str(body.get("identifier")).trim();
+            String pass = str(body.get("password"));
+
+            if (identifier.equalsIgnoreCase("admin") && pass.equals("1234")) {
+                sendJson(ex, 200, "{\"ok\":true,\"role\":\"admin\"}");
+                return;
+            }
+
+            CustomerAccount matched = null;
+            synchronized (JKWaterWebServer.class) {
+                for (CustomerAccount a : data.customerAccounts) {
+                    if ((a.username.equalsIgnoreCase(identifier) || a.gmail.equalsIgnoreCase(identifier))
+                            && a.password.equals(pass)) {
+                        matched = a;
+                        break;
+                    }
+                }
+            }
+
+            if (matched != null) {
+                sendJson(ex, 200, "{\"ok\":true,\"role\":\"customer\",\"account\":" + accountToJson(matched) + "}");
+                return;
+            }
+
+            sendJson(ex, 401, errorJson("Invalid username/Gmail or password."));
+        }
+    }
+
+    static class RegisterHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange ex) throws IOException {
+            if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) { sendJson(ex, 405, errorJson("Method not allowed")); return; }
+            Map<String, Object> body = parseJsonBody(ex);
+            String fullName = str(body.get("fullName")).trim();
+            String username = str(body.get("username")).trim();
+            String gmail = str(body.get("gmail")).trim();
+            String phone = str(body.get("phone")).trim();
+            String address = str(body.get("address")).trim();
+            String password = str(body.get("password"));
+
+            if (fullName.isEmpty() || username.isEmpty() || gmail.isEmpty() || phone.isEmpty() || address.isEmpty() || password.isEmpty()) {
+                sendJson(ex, 400, errorJson("Please fill in all fields."));
+                return;
+            }
+            if (username.equalsIgnoreCase("admin") || gmail.equalsIgnoreCase("admin")) {
+                sendJson(ex, 400, errorJson("This username is reserved. Please choose another one."));
+                return;
+            }
+
+            CustomerAccount created;
+            synchronized (JKWaterWebServer.class) {
+                for (CustomerAccount a : data.customerAccounts) {
+                    if (a.username.equalsIgnoreCase(username) || a.gmail.equalsIgnoreCase(gmail)) {
+                        sendJson(ex, 409, errorJson("Username or Gmail is already registered."));
+                        return;
+                    }
+                }
+                created = new CustomerAccount(fullName, username, gmail, phone, address, password, "light");
+                data.customerAccounts.add(created);
+                saveData();
+            }
+            sendJson(ex, 200, "{\"ok\":true,\"account\":" + accountToJson(created) + "}");
+        }
+    }
+
+    static class PosSaleHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange ex) throws IOException {
+            if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) { sendJson(ex, 405, errorJson("Method not allowed")); return; }
+            Map<String, Object> body = parseJsonBody(ex);
+            String name = str(body.get("name")).trim();
+            int roundUnits = Math.max(0, toInt(body.get("roundUnits")));
+            int slimUnits = Math.max(0, toInt(body.get("slimUnits")));
+            double cash = Math.max(0, toDouble(body.get("cash")));
+
+            int items = roundUnits + slimUnits;
+            double total = items * PRICE;
+
+            if (name.isEmpty() || items <= 0) {
+                sendJson(ex, 400, errorJson("Fill in details."));
+                return;
+            }
+            if (cash < total) {
+                sendJson(ex, 400, errorJson("Insufficient cash."));
+                return;
+            }
+
+            synchronized (JKWaterWebServer.class) {
+                recordTransactionToStation(name, roundUnits, slimUnits, cash, null);
+                saveData();
+            }
+            sendJson(ex, 200, "{\"ok\":true}");
+        }
+    }
+
+    static class PlaceOrderHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange ex) throws IOException {
+            if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) { sendJson(ex, 405, errorJson("Method not allowed")); return; }
+            Map<String, Object> body = parseJsonBody(ex);
+            String username = str(body.get("username")).trim();
+            int qR = Math.max(0, toInt(body.get("roundQty")));
+            int qS = Math.max(0, toInt(body.get("slimQty")));
+            String fulfillment = str(body.get("fulfillment")).trim();
+            String address = str(body.get("address")).trim();
+            String phone = str(body.get("phone")).trim();
+            String note = str(body.get("note")).trim();
+
+            if (!"Pick-up".equals(fulfillment)) fulfillment = "Delivery";
+            int items = qR + qS;
+            if (items <= 0) { sendJson(ex, 400, errorJson("Please select at least 1 gallon to order.")); return; }
+            if (phone.isEmpty()) { sendJson(ex, 400, errorJson("Please enter your contact phone number.")); return; }
+            if ("Delivery".equals(fulfillment) && address.isEmpty()) {
+                sendJson(ex, 400, errorJson("Please enter your delivery address."));
+                return;
+            }
+
+            synchronized (JKWaterWebServer.class) {
+                CustomerAccount acc = findAccountByUsername(username);
+                if (acc == null) {
+                    sendJson(ex, 404, errorJson("Customer account not found."));
+                    return;
+                }
+                LocalDateTime now = LocalDateTime.now();
+                OnlineOrder order = new OnlineOrder();
+                order.id = "ORD-" + System.currentTimeMillis();
+                order.customerName = acc.fullName;
+                order.customerUsername = acc.username;
+                order.phone = phone;
+                order.address = "Delivery".equals(fulfillment) ? address : "Station Pick-up";
+                order.roundQty = qR;
+                order.slimQty = qS;
+                order.items = items;
+                order.total = items * PRICE;
+                order.fulfillment = fulfillment;
+                order.paymentMethod = "Cash";
+                order.note = note;
+                order.status = "Pending";
+                order.date = now.format(DATE_FMT);
+                order.time = now.format(TIME_FMT);
+                order.dateTime = now.format(DATETIME_FMT);
+                order.timestamp = System.currentTimeMillis();
+
+                data.customerOrders.add(0, order);
+                saveData();
+            }
+            sendJson(ex, 200, "{\"ok\":true}");
+        }
+    }
+
+    static class OrderStatusHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange ex) throws IOException {
+            if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) { sendJson(ex, 405, errorJson("Method not allowed")); return; }
+            Map<String, Object> body = parseJsonBody(ex);
+            String orderId = str(body.get("orderId")).trim();
+            String newStatus = str(body.get("status")).trim();
+            String role = str(body.get("role")).trim();
+            String username = str(body.get("username")).trim();
+
+            synchronized (JKWaterWebServer.class) {
+                OnlineOrder order = null;
+                for (OnlineOrder o : data.customerOrders) {
+                    if (o.id.equals(orderId)) {
+                        order = o;
+                        break;
+                    }
+                }
+                if (order == null) {
+                    sendJson(ex, 404, errorJson("Order not found."));
+                    return;
+                }
+
+                if ("customer".equals(role)) {
+                    CustomerAccount acc = findAccountByUsername(username);
+                    if (acc == null || (!order.customerUsername.equalsIgnoreCase(acc.username) && !order.customerName.equalsIgnoreCase(acc.fullName))) {
+                        sendJson(ex, 403, errorJson("Unauthorized."));
+                        return;
+                    }
+                    if (!"Cancelled".equals(newStatus) || !"Pending".equals(order.status)) {
+                        sendJson(ex, 400, errorJson("Only pending orders can be cancelled."));
+                        return;
+                    }
+                    order.status = "Cancelled";
+                    saveData();
+                    sendJson(ex, 200, "{\"ok\":true}");
+                    return;
+                }
+
+                if ("Cancelled".equals(newStatus)) {
+                    order.status = "Cancelled";
+                    saveData();
+                    sendJson(ex, 200, "{\"ok\":true}");
+                    return;
+                }
+
+                if ("Out for Delivery".equals(newStatus)) {
+                    order.status = "Out for Delivery";
+                    saveData();
+                    sendJson(ex, 200, "{\"ok\":true}");
+                    return;
+                }
+
+                if ("Completed".equals(newStatus)) {
+                    if ("Completed".equals(order.status) || "Cancelled".equals(order.status)) {
+                        sendJson(ex, 400, errorJson("Order already finalized."));
+                        return;
+                    }
+                    String labelNote = "Online Order (" + order.fulfillment + " \u2022 Cash)";
+                    recordTransactionToStation(order.customerName, order.roundQty, order.slimQty, order.total, labelNote);
+                    order.status = "Completed";
+                    order.completedAt = LocalDateTime.now().format(DATETIME_FMT);
+                    saveData();
+                    sendJson(ex, 200, "{\"ok\":true,\"customerName\":" + jsonStr(order.customerName) + "}");
+                    return;
+                }
+            }
+            sendJson(ex, 400, errorJson("Invalid status update."));
+        }
+    }
+
+    static class DeleteCustomerHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange ex) throws IOException {
+            if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) { sendJson(ex, 405, errorJson("Method not allowed")); return; }
+            Map<String, Object> body = parseJsonBody(ex);
+            String name = str(body.get("name")).trim();
+
+            synchronized (JKWaterWebServer.class) {
+                CustomerRecord target = null;
+                for (CustomerRecord c : data.activeCustomers) {
+                    if (c.name.equalsIgnoreCase(name)) {
+                        target = c;
+                        break;
+                    }
+                }
+                if (target == null) {
+                    sendJson(ex, 404, errorJson("Customer not found."));
+                    return;
+                }
+                int totalUnits = target.roundCount + target.slimCount;
+                data.lifetimeSales = Math.max(0, Math.round((data.lifetimeSales - target.totalAmountSpent) * 100.0) / 100.0);
+                data.lifetimeRefills = Math.max(0, Math.round((data.lifetimeRefills - totalUnits) * 100.0) / 100.0);
+
+                Iterator<HistoryEntry> it = data.history.iterator();
+                while (it.hasNext()) {
+                    if (it.next().name.equalsIgnoreCase(target.name)) {
+                        it.remove();
+                    }
+                }
+                data.activeCustomers.remove(target);
+                saveData();
+            }
+            sendJson(ex, 200, "{\"ok\":true}");
+        }
+    }
+
+    static class ProfileUpdateHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange ex) throws IOException {
+            if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) { sendJson(ex, 405, errorJson("Method not allowed")); return; }
+            Map<String, Object> body = parseJsonBody(ex);
+            String currentUsername = str(body.get("currentUsername")).trim();
+            String fullName = str(body.get("fullName")).trim();
+            String username = str(body.get("username")).trim();
+            String gmail = str(body.get("gmail")).trim();
+            String phone = str(body.get("phone")).trim();
+            String address = str(body.get("address")).trim();
+
+            if (fullName.isEmpty() || username.isEmpty() || gmail.isEmpty() || phone.isEmpty() || address.isEmpty()) {
+                sendJson(ex, 400, errorJson("All profile fields are required."));
+                return;
+            }
+            if (username.equalsIgnoreCase("admin") || gmail.equalsIgnoreCase("admin")) {
+                sendJson(ex, 400, errorJson("This username is reserved. Please choose another one."));
+                return;
+            }
+
+            CustomerAccount acc;
+            synchronized (JKWaterWebServer.class) {
+                acc = findAccountByUsername(currentUsername);
+                if (acc == null) {
+                    sendJson(ex, 404, errorJson("Account not found."));
+                    return;
+                }
+                for (CustomerAccount a : data.customerAccounts) {
+                    if (a != acc && (a.username.equalsIgnoreCase(username) || a.gmail.equalsIgnoreCase(gmail))) {
+                        sendJson(ex, 409, errorJson("Username or Gmail is already used by another account."));
+                        return;
+                    }
+                }
+                acc.fullName = fullName;
+                acc.username = username;
+                acc.gmail = gmail;
+                acc.phone = phone;
+                acc.address = address;
+                saveData();
+            }
+            sendJson(ex, 200, "{\"ok\":true,\"account\":" + accountToJson(acc) + "}");
+        }
+    }
+
+    static class PasswordChangeHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange ex) throws IOException {
+            if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) { sendJson(ex, 405, errorJson("Method not allowed")); return; }
+            Map<String, Object> body = parseJsonBody(ex);
+            String username = str(body.get("username")).trim();
+            String currPass = str(body.get("currentPassword"));
+            String newPass = str(body.get("newPassword"));
+            String confPass = str(body.get("confirmPassword"));
+
+            synchronized (JKWaterWebServer.class) {
+                CustomerAccount acc = findAccountByUsername(username);
+                if (acc == null) {
+                    sendJson(ex, 404, errorJson("Account not found."));
+                    return;
+                }
+                if (!currPass.equals(acc.password)) {
+                    sendJson(ex, 400, errorJson("Current password is incorrect."));
+                    return;
+                }
+                if (newPass.isEmpty()) {
+                    sendJson(ex, 400, errorJson("Please enter a new password."));
+                    return;
+                }
+                if (!newPass.equals(confPass)) {
+                    sendJson(ex, 400, errorJson("New password and confirmation do not match."));
+                    return;
+                }
+                acc.password = newPass;
+                saveData();
+            }
+            sendJson(ex, 200, "{\"ok\":true}");
+        }
+    }
+
+    static class ThemeChangeHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange ex) throws IOException {
+            if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) { sendJson(ex, 405, errorJson("Method not allowed")); return; }
+            Map<String, Object> body = parseJsonBody(ex);
+            String username = str(body.get("username")).trim();
+            String theme = "dark".equalsIgnoreCase(str(body.get("theme"))) ? "dark" : "light";
+
+            synchronized (JKWaterWebServer.class) {
+                CustomerAccount acc = findAccountByUsername(username);
+                if (acc != null) {
+                    acc.theme = theme;
+                    saveData();
+                }
+            }
+            sendJson(ex, 200, "{\"ok\":true}");
+        }
+    }
+
+    static class JohnKenHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange ex) throws IOException {
+            if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) { sendJson(ex, 405, errorJson("Method not allowed")); return; }
+            Map<String, Object> body = parseJsonBody(ex);
+            String q = str(body.get("query")).toLowerCase().trim();
+            String answerHtml;
+            synchronized (JKWaterWebServer.class) {
+                answerHtml = answerJohnKenQuery(q);
+            }
+            sendJson(ex, 200, "{\"ok\":true,\"html\":" + jsonStr(answerHtml) + "}");
+        }
+    }
+
+    static class ExportExcelHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange ex) throws IOException {
+            StringBuilder csv = new StringBuilder("Name,Round,Slim,Total Amount,Cash Tendered,Total Change\n");
+            synchronized (JKWaterWebServer.class) {
+                for (CustomerRecord c : data.activeCustomers) {
+                    csv.append(csvEscape(c.name)).append(",")
+                       .append(c.roundCount).append(",")
+                       .append(c.slimCount).append(",")
+                       .append(String.format(Locale.US, "%.2f", c.totalAmountSpent)).append(",")
+                       .append(String.format(Locale.US, "%.2f", c.totalCashTendered)).append(",")
+                       .append(String.format(Locale.US, "%.2f", c.totalChangeReceived)).append("\n");
+                }
+            }
+            sendDownload(ex, "text/csv; charset=UTF-8", "JK_Water_Report.csv", csv.toString());
+        }
+    }
+
+    static class ExportNotepadHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange ex) throws IOException {
+            StringBuilder text = new StringBuilder("JK WATER STATION LOG\nGenerated: " + LocalDateTime.now().format(DATETIME_FMT) + "\n\n");
+            synchronized (JKWaterWebServer.class) {
+                for (CustomerRecord c : data.activeCustomers) {
+                    text.append("Name: ").append(c.name).append("\n")
+                        .append("Round: ").append(c.roundCount).append("\n")
+                        .append("Slim: ").append(c.slimCount).append("\n")
+                        .append("Total: PHP ").append(String.format(Locale.US, "%.2f", c.totalAmountSpent)).append("\n")
+                        .append("------------------------\n");
+                }
+            }
+            sendDownload(ex, "text/plain; charset=UTF-8", "JK_Water_Log.txt", text.toString());
+        }
+    }
+
+    static class ExportCustomerHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange ex) throws IOException {
+            Map<String, String> query = parseQuery(ex.getRequestURI().getRawQuery());
+            String username = query.get("username");
+
+            StringBuilder text = new StringBuilder();
+            String filename = "JK_Statement.txt";
+            synchronized (JKWaterWebServer.class) {
+                CustomerAccount acc = findAccountByUsername(username);
+                if (acc == null) {
+                    sendText(ex, 404, "text/plain; charset=UTF-8", "Account not found.");
+                    return;
+                }
+                filename = "JK_Statement_" + acc.fullName.replaceAll("\\s+", "_") + ".txt";
+
+                String full = acc.fullName.trim().toLowerCase();
+                String user = acc.username.trim().toLowerCase();
+
+                CustomerRecord record = null;
+                for (CustomerRecord c : data.activeCustomers) {
+                    String cn = c.name.trim().toLowerCase();
+                    if (cn.equals(full) || cn.equals(user)) {
+                        record = c;
+                        break;
+                    }
+                }
+
+                List<HistoryEntry> myHist = new ArrayList<HistoryEntry>();
+                for (OnlineOrder o : data.customerOrders) {
+                    String on = o.customerName != null ? o.customerName.trim().toLowerCase() : "";
+                    String ou = o.customerUsername != null ? o.customerUsername.trim().toLowerCase() : "";
+                    if ((on.equals(full) || on.equals(user) || ou.equals(user)) && !"Completed".equals(o.status)) {
+                        HistoryEntry he = new HistoryEntry();
+                        he.dateTime = o.dateTime;
+                        he.note = "Online Order (" + o.fulfillment + " \u2022 Cash)";
+                        he.items = o.items;
+                        he.total = o.total;
+                        he.status = o.status;
+                        myHist.add(he);
+                    }
+                }
+                for (HistoryEntry h : data.history) {
+                    String hn = h.name != null ? h.name.trim().toLowerCase() : "";
+                    if (hn.equals(full) || hn.equals(user)) {
+                        myHist.add(h);
+                    }
+                }
+
+                double totalCashPaid = record != null ? record.totalAmountSpent : 0;
+                text.append("JOHN-KENNETH WATER REFILLING STATION\nCUSTOMER ORDER STATEMENT\n");
+                text.append("Customer: ").append(acc.fullName).append(" (").append(acc.gmail).append(")\n");
+                text.append("Phone: ").append(acc.phone != null && !acc.phone.isEmpty() ? acc.phone : "N/A").append("\n");
+                text.append("Address: ").append(acc.address != null && !acc.address.isEmpty() ? acc.address : "N/A").append("\n");
+                text.append("Generated: ").append(LocalDateTime.now().format(DATETIME_FMT)).append("\n");
+                text.append("Total Round Gallons: ").append(record != null ? record.roundCount : 0).append("\n");
+                text.append("Total Slim Gallons: ").append(record != null ? record.slimCount : 0).append("\n");
+                text.append("Total Cash Paid: PHP ").append(String.format(Locale.US, "%.2f", totalCashPaid)).append("\n");
+                text.append("========================================\n\n");
+
+                for (HistoryEntry h : myHist) {
+                    String dt = h.dateTime != null ? h.dateTime : "N/A";
+                    String label = h.note != null ? h.note : "Refill Order";
+                    text.append(dt).append(" | ").append(label).append(" | ")
+                        .append(h.items).append(" unit(s) | PHP ")
+                        .append(String.format(Locale.US, "%.2f", h.total)).append(" | ")
+                        .append(h.status).append("\n");
+                }
+            }
+            sendDownload(ex, "text/plain; charset=UTF-8", filename, text.toString());
+        }
+    }
+
+    // =========================================================================
+    // JOHNKEN AI QUERY ENGINE (JAVA SERVER-SIDE)
+    // =========================================================================
+    private static String answerJohnKenQuery(String query) {
+        int totalRound = 0;
+        int totalSlim = 0;
+        for (CustomerRecord c : data.activeCustomers) {
+            totalRound += c.roundCount;
+            totalSlim += c.slimCount;
+        }
+
+        List<OnlineOrder> pendingOrders = new ArrayList<OnlineOrder>();
+        for (OnlineOrder o : data.customerOrders) {
+            if ("Pending".equals(o.status) || "Out for Delivery".equals(o.status)) {
+                pendingOrders.add(o);
+            }
+        }
+
+        if (query.contains("how much") || query.contains("status") || query.contains("record") || query.contains("customer")) {
+            for (CustomerRecord c : data.activeCustomers) {
+                if (query.contains(c.name.toLowerCase())) {
+                    return "<b>Customer Record for " + escHtml(c.name) + ":</b><br>"
+                            + "&bull; Total Spent: <b>&#8369; " + String.format(Locale.US, "%.2f", c.totalAmountSpent) + "</b><br>"
+                            + "&bull; Gallons Ordered: " + c.roundCount + " Round, " + c.slimCount + " Slim (" + (c.roundCount + c.slimCount) + " total)<br>"
+                            + "&bull; Cash Tendered: &#8369; " + String.format(Locale.US, "%.2f", c.totalCashTendered)
+                            + " | Change Received: &#8369; " + String.format(Locale.US, "%.2f", c.totalChangeReceived);
+                }
+            }
+        }
+
+        if (query.contains("pending") || query.contains("online order") || query.contains("delivery")) {
+            if (pendingOrders.isEmpty()) {
+                return "&#9989; <b>All caught up!</b> There are currently <b>0</b> pending online orders.";
+            }
+            StringBuilder sb = new StringBuilder("&#128230; <b>Pending Online Orders (" + pendingOrders.size() + "):</b><br><br>");
+            for (OnlineOrder o : pendingOrders) {
+                sb.append("&bull; <b>").append(escHtml(o.customerName)).append("</b> &mdash; ")
+                  .append(o.items).append(" unit(s) (&#8369; ")
+                  .append(String.format(Locale.US, "%.2f", o.total)).append(") [")
+                  .append(escHtml(o.status)).append("]<br>");
+            }
+            return sb.toString();
+        }
+
+        if (query.contains("today") || query.contains("recent sale") || query.contains("sales today")) {
+            String todayStr = LocalDate.now().format(DATE_FMT);
+            int count = 0;
+            double sessionSales = 0;
+            int sessionItems = 0;
+            for (HistoryEntry h : data.history) {
+                if ((h.date == null || h.date.equals(todayStr)) && "Paid".equals(h.status)) {
+                    count++;
+                    sessionSales += h.total;
+                    sessionItems += h.items;
+                }
+            }
+            return "<b>Today's Sales Analysis (" + todayStr + "):</b><br>"
+                    + "&bull; Completed Orders Today: <b>" + count + "</b><br>"
+                    + "&bull; Refills Completed Today: <b>" + sessionItems + " units</b><br>"
+                    + "&bull; Today's Sales Revenue: <b>&#8369; " + String.format(Locale.US, "%.2f", sessionSales) + "</b><br>"
+                    + "&bull; All-Time Lifetime Sales: <b>&#8369; " + String.format(Locale.US, "%.2f", data.lifetimeSales) + "</b>";
+        }
+
+        if (query.contains("summary") || query.contains("overview") || query.contains("report") || query.contains("performance")) {
+            return "&#128202; <b>Complete Station Performance Summary:</b><br>"
+                    + "&bull; <b>Lifetime Sales:</b> &#8369; " + String.format(Locale.US, "%.2f", data.lifetimeSales) + "<br>"
+                    + "&bull; <b>Total Refills Sold:</b> " + formatNum(data.lifetimeRefills) + " gallons<br>"
+                    + "&bull; <b>Gallon Breakdown:</b> " + totalRound + " Round &amp; " + totalSlim + " Slim<br>"
+                    + "&bull; <b>Active Customers:</b> " + data.activeCustomers.size() + " registered<br>"
+                    + "&bull; <b>Pending Online Orders:</b> " + pendingOrders.size();
+        }
+
+        if (query.contains("round") || query.contains("slim") || query.contains("gallon") || query.contains("bottle")) {
+            int totalGallons = totalRound + totalSlim;
+            String roundPct = totalGallons > 0 ? String.format(Locale.US, "%.1f", (totalRound * 100.0) / totalGallons) : "0";
+            String slimPct = totalGallons > 0 ? String.format(Locale.US, "%.1f", (totalSlim * 100.0) / totalGallons) : "0";
+            return "&#129524; <b>Gallon Type Breakdown:</b><br>"
+                    + "&bull; <b>Round Gallons:</b> " + totalRound + " units (" + roundPct + "%)<br>"
+                    + "&bull; <b>Slim Gallons:</b> " + totalSlim + " units (" + slimPct + "%)<br>"
+                    + "&bull; <b>Total tracked:</b> " + totalGallons + " gallons ordered by registered customers.";
+        }
+
+        if (query.contains("top") || query.contains("best") || query.contains("vip") || query.contains("highest")) {
+            if (data.activeCustomers.isEmpty()) return "No customer records have been saved yet.";
+            List<CustomerRecord> sorted = new ArrayList<CustomerRecord>(data.activeCustomers);
+            Collections.sort(sorted, new Comparator<CustomerRecord>() {
+                @Override public int compare(CustomerRecord a, CustomerRecord b) {
+                    return Double.compare(b.totalAmountSpent, a.totalAmountSpent);
+                }
+            });
+            StringBuilder sb = new StringBuilder("&#127942; <b>Top Customers by Spend:</b><br>");
+            int top = Math.min(3, sorted.size());
+            for (int i = 0; i < top; i++) {
+                CustomerRecord c = sorted.get(i);
+                sb.append(i + 1).append(". <b>").append(escHtml(c.name)).append("</b> &mdash; &#8369; ")
+                  .append(String.format(Locale.US, "%.2f", c.totalAmountSpent)).append(" (")
+                  .append(c.roundCount + c.slimCount).append(" refills)<br>");
+            }
+            return sb.toString();
+        }
+
+        if (query.contains("sales") || query.contains("revenue") || query.contains("income") || query.contains("money")) {
+            return "&#128176; <b>Sales Information:</b><br>"
+                    + "&bull; Lifetime Total Sales: <b>&#8369; " + String.format(Locale.US, "%.2f", data.lifetimeSales) + "</b><br>"
+                    + "&bull; Paid Gallons Dispensed: <b>" + formatNum(data.lifetimeRefills) + " units</b> (at &#8369; " + String.format(Locale.US, "%.2f", PRICE) + " each)";
+        }
+
+        return "I'm here to help with your station records! You can ask me:<br>"
+                + "&bull; <i>\"Give me a station summary\"</i><br>"
+                + "&bull; <i>\"How much sales today?\"</i><br>"
+                + "&bull; <i>\"How many pending online orders?\"</i><br>"
+                + "&bull; <i>\"How many round vs slim gallons sold?\"</i><br>"
+                + "&bull; Or ask about any specific customer like: <i>\"Status of [Customer Name]\"</i>";
+    }
+
+    // =========================================================================
+    // JSON SERIALIZATION & PARSING (ZERO EXTERNAL DEPENDENCIES)
+    // =========================================================================
+    private static String buildStateJson(String username) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("{\"rev\":").append(revision);
+        sb.append(",\"lifetime\":{\"sales\":").append(String.format(Locale.US, "%.2f", data.lifetimeSales))
+          .append(",\"refills\":").append(formatNum(data.lifetimeRefills)).append("}");
+
+        sb.append(",\"activeCustomers\":[");
+        for (int i = 0; i < data.activeCustomers.size(); i++) {
+            if (i > 0) sb.append(",");
+            CustomerRecord c = data.activeCustomers.get(i);
+            sb.append("{\"name\":").append(jsonStr(c.name))
+              .append(",\"roundCount\":").append(c.roundCount)
+              .append(",\"slimCount\":").append(c.slimCount)
+              .append(",\"totalAmountSpent\":").append(String.format(Locale.US, "%.2f", c.totalAmountSpent))
+              .append(",\"totalCashTendered\":").append(String.format(Locale.US, "%.2f", c.totalCashTendered))
+              .append(",\"totalChangeReceived\":").append(String.format(Locale.US, "%.2f", c.totalChangeReceived))
+              .append(",\"date\":").append(jsonStr(c.date))
+              .append(",\"time\":").append(jsonStr(c.time))
+              .append(",\"dateTime\":").append(jsonStr(c.dateTime)).append("}");
+        }
+        sb.append("]");
+
+        sb.append(",\"history\":[");
+        for (int i = 0; i < data.history.size(); i++) {
+            if (i > 0) sb.append(",");
+            HistoryEntry h = data.history.get(i);
+            sb.append("{\"name\":").append(jsonStr(h.name))
+              .append(",\"items\":").append(h.items)
+              .append(",\"roundQty\":").append(h.roundQty)
+              .append(",\"slimQty\":").append(h.slimQty)
+              .append(",\"total\":").append(String.format(Locale.US, "%.2f", h.total))
+              .append(",\"status\":").append(jsonStr(h.status))
+              .append(",\"note\":").append(h.note == null ? "null" : jsonStr(h.note))
+              .append(",\"date\":").append(jsonStr(h.date))
+              .append(",\"time\":").append(jsonStr(h.time))
+              .append(",\"dateTime\":").append(jsonStr(h.dateTime)).append("}");
+        }
+        sb.append("]");
+
+        sb.append(",\"customerOrders\":[");
+        for (int i = 0; i < data.customerOrders.size(); i++) {
+            if (i > 0) sb.append(",");
+            OnlineOrder o = data.customerOrders.get(i);
+            sb.append("{\"id\":").append(jsonStr(o.id))
+              .append(",\"customerName\":").append(jsonStr(o.customerName))
+              .append(",\"customerUsername\":").append(jsonStr(o.customerUsername))
+              .append(",\"phone\":").append(jsonStr(o.phone))
+              .append(",\"address\":").append(jsonStr(o.address))
+              .append(",\"roundQty\":").append(o.roundQty)
+              .append(",\"slimQty\":").append(o.slimQty)
+              .append(",\"items\":").append(o.items)
+              .append(",\"total\":").append(String.format(Locale.US, "%.2f", o.total))
+              .append(",\"fulfillment\":").append(jsonStr(o.fulfillment))
+              .append(",\"paymentMethod\":").append(jsonStr(o.paymentMethod))
+              .append(",\"note\":").append(jsonStr(o.note))
+              .append(",\"status\":").append(jsonStr(o.status))
+              .append(",\"date\":").append(jsonStr(o.date))
+              .append(",\"time\":").append(jsonStr(o.time))
+              .append(",\"dateTime\":").append(jsonStr(o.dateTime))
+              .append(",\"timestamp\":").append(o.timestamp).append("}");
+        }
+        sb.append("]");
+
+        CustomerAccount acc = findAccountByUsername(username);
+        sb.append(",\"account\":").append(acc == null ? "null" : accountToJson(acc));
+        sb.append("}");
+        return sb.toString();
+    }
+
+    private static String accountToJson(CustomerAccount a) {
+        return "{\"fullName\":" + jsonStr(a.fullName)
+                + ",\"username\":" + jsonStr(a.username)
+                + ",\"gmail\":" + jsonStr(a.gmail)
+                + ",\"phone\":" + jsonStr(a.phone)
+                + ",\"address\":" + jsonStr(a.address)
+                + ",\"theme\":" + jsonStr(a.theme == null ? "light" : a.theme) + "}";
+    }
+
+    private static String errorJson(String msg) {
+        return "{\"ok\":false,\"error\":" + jsonStr(msg) + "}";
+    }
+
+    private static String jsonStr(String s) {
+        if (s == null) return "null";
+        StringBuilder sb = new StringBuilder("\"");
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            switch (ch) {
+                case '"': sb.append("\\\""); break;
+                case '\\': sb.append("\\\\"); break;
+                case '\b': sb.append("\\b"); break;
+                case '\f': sb.append("\\f"); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                default:
+                    if (ch < 0x20) {
+                        sb.append(String.format("\\u%04x", (int) ch));
+                    } else {
+                        sb.append(ch);
+                    }
+            }
+        }
+        sb.append("\"");
+        return sb.toString();
+    }
+
+    private static Map<String, Object> parseJsonBody(HttpExchange ex) throws IOException {
+        String raw = readBody(ex).trim();
+        if (raw.isEmpty()) return new HashMap<String, Object>();
+        Object parsed = new MiniJsonParser(raw).parseValue();
+        if (parsed instanceof Map) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> map = (Map<String, Object>) parsed;
+            return map;
+        }
+        return new HashMap<String, Object>();
+    }
+
+    static class MiniJsonParser {
+        private final String src;
+        private int pos = 0;
+
+        MiniJsonParser(String src) { this.src = src; }
+
+        void skipWs() {
+            while (pos < src.length() && Character.isWhitespace(src.charAt(pos))) pos++;
+        }
+
+        Object parseValue() {
+            skipWs();
+            if (pos >= src.length()) return null;
+            char ch = src.charAt(pos);
+            if (ch == '{') return parseObject();
+            if (ch == '[') return parseArray();
+            if (ch == '"') return parseString();
+            if (ch == 't' && src.startsWith("true", pos)) { pos += 4; return Boolean.TRUE; }
+            if (ch == 'f' && src.startsWith("false", pos)) { pos += 5; return Boolean.FALSE; }
+            if (ch == 'n' && src.startsWith("null", pos)) { pos += 4; return null; }
+            return parseNumber();
+        }
+
+        Map<String, Object> parseObject() {
+            Map<String, Object> map = new LinkedHashMap<String, Object>();
+            pos++;
+            skipWs();
+            if (pos < src.length() && src.charAt(pos) == '}') { pos++; return map; }
+            while (pos < src.length()) {
+                skipWs();
+                if (pos >= src.length() || src.charAt(pos) != '"') break;
+                String key = parseString();
+                skipWs();
+                if (pos < src.length() && src.charAt(pos) == ':') pos++;
+                Object val = parseValue();
+                map.put(key, val);
+                skipWs();
+                if (pos < src.length() && src.charAt(pos) == ',') { pos++; continue; }
+                if (pos < src.length() && src.charAt(pos) == '}') { pos++; break; }
+                break;
+            }
+            return map;
+        }
+
+        List<Object> parseArray() {
+            List<Object> list = new ArrayList<Object>();
+            pos++;
+            skipWs();
+            if (pos < src.length() && src.charAt(pos) == ']') { pos++; return list; }
+            while (pos < src.length()) {
+                list.add(parseValue());
+                skipWs();
+                if (pos < src.length() && src.charAt(pos) == ',') { pos++; continue; }
+                if (pos < src.length() && src.charAt(pos) == ']') { pos++; break; }
+                break;
+            }
+            return list;
+        }
+
+        String parseString() {
+            pos++;
+            StringBuilder sb = new StringBuilder();
+            while (pos < src.length()) {
+                char ch = src.charAt(pos++);
+                if (ch == '"') return sb.toString();
+                if (ch == '\\' && pos < src.length()) {
+                    char esc = src.charAt(pos++);
+                    switch (esc) {
+                        case '"': sb.append('"'); break;
+                        case '\\': sb.append('\\'); break;
+                        case '/': sb.append('/'); break;
+                        case 'b': sb.append('\b'); break;
+                        case 'f': sb.append('\f'); break;
+                        case 'n': sb.append('\n'); break;
+                        case 'r': sb.append('\r'); break;
+                        case 't': sb.append('\t'); break;
+                        case 'u':
+                            if (pos + 4 <= src.length()) {
+                                String hex = src.substring(pos, pos + 4);
+                                sb.append((char) Integer.parseInt(hex, 16));
+                                pos += 4;
+                            }
+                            break;
+                        default: sb.append(esc);
+                    }
+                } else {
+                    sb.append(ch);
+                }
+            }
+            return sb.toString();
+        }
+
+        Number parseNumber() {
+            int start = pos;
+            while (pos < src.length()) {
+                char c = src.charAt(pos);
+                if (Character.isDigit(c) || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E') pos++;
+                else break;
+            }
+            String s = src.substring(start, pos);
+            try {
+                if (s.contains(".") || s.contains("e") || s.contains("E")) return Double.parseDouble(s);
+                return Long.parseLong(s);
+            } catch (Exception e) {
+                return 0;
+            }
+        }
+    }
+
+    // =========================================================================
+    // HTTP & STRING HELPERS
+    // =========================================================================
+    private static String readBody(HttpExchange ex) throws IOException {
+        InputStream is = ex.getRequestBody();
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = is.read(buf)) != -1) {
+            baos.write(buf, 0, n);
+        }
+        return new String(baos.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    private static void sendJson(HttpExchange ex, int status, String json) throws IOException {
+        Headers h = ex.getResponseHeaders();
+        h.set("Cache-Control", "no-store");
+        sendText(ex, status, "application/json; charset=UTF-8", json);
+    }
+
+    private static void sendText(HttpExchange ex, int status, String contentType, String text) throws IOException {
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().set("Content-Type", contentType);
+        ex.sendResponseHeaders(status, bytes.length);
+        OutputStream os = ex.getResponseBody();
+        os.write(bytes);
+        os.close();
+    }
+
+    private static void sendDownload(HttpExchange ex, String contentType, String filename, String content) throws IOException {
+        byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+        Headers h = ex.getResponseHeaders();
+        h.set("Content-Type", contentType);
+        h.set("Content-Disposition", "attachment; filename=\"" + filename + "\"");
+        ex.sendResponseHeaders(200, bytes.length);
+        OutputStream os = ex.getResponseBody();
+        os.write(bytes);
+        os.close();
+    }
+
+    private static Map<String, String> parseQuery(String rawQuery) {
+        Map<String, String> map = new HashMap<String, String>();
+        if (rawQuery == null || rawQuery.isEmpty()) return map;
+        String[] pairs = rawQuery.split("&");
+        for (String pair : pairs) {
+            int idx = pair.indexOf('=');
+            try {
+                if (idx > 0) {
+                    String k = URLDecoder.decode(pair.substring(0, idx), "UTF-8");
+                    String v = URLDecoder.decode(pair.substring(idx + 1), "UTF-8");
+                    map.put(k, v);
+                }
+            } catch (Exception ignored) {}
+        }
+        return map;
+    }
+
+    private static String str(Object o) { return o == null ? "" : String.valueOf(o); }
+
+    private static int toInt(Object o) {
+        if (o instanceof Number) return ((Number) o).intValue();
+        try { return Integer.parseInt(str(o).trim()); } catch (Exception e) { return 0; }
+    }
+
+    private static double toDouble(Object o) {
+        if (o instanceof Number) return ((Number) o).doubleValue();
+        try { return Double.parseDouble(str(o).trim()); } catch (Exception e) { return 0; }
+    }
+
+    private static String formatNum(double v) {
+        if (v == (long) v) return String.valueOf((long) v);
+        return String.format(Locale.US, "%.2f", v);
+    }
+
+    private static String escHtml(String s) {
+        if (s == null) return "";
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;");
+    }
+
+    private static String csvEscape(String s) {
+        if (s == null) return "";
+        if (s.contains(",") || s.contains("\"") || s.contains("\n")) {
+            return "\"" + s.replace("\"", "\"\"") + "\"";
+        }
+        return s;
+    }
+
+    // =========================================================================
+    // EXACT FRONTEND HTML / CSS (SPLIT INTO PARTS TO AVOID 64KB STRING LIMIT)
+    // =========================================================================
+    private static String getFrontendHtml() {
+        StringBuilder sb = new StringBuilder(65536);
+        sb.append(FRONTEND_HEAD);
+        sb.append(FRONTEND_BODY);
+        sb.append(FRONTEND_SCRIPT);
+        return sb.toString();
+    }
+
+    private static final String FRONTEND_HEAD =
+        "<!DOCTYPE html>\n" +
+        "<html lang=\"en\">\n" +
+        "<head>\n" +
+        "    <meta charset=\"UTF-8\">\n" +
+        "    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no\">\n" +
+        "    <title>John-Kenneth Water Refilling Station</title>\n" +
+        "    <link href=\"https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap\" rel=\"stylesheet\">\n" +
+        "    <link rel=\"stylesheet\" href=\"https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css\">\n" +
+        "    <style>\n" +
+        "        :root {\n" +
+        "            --primary: #2563eb;\n" +
+        "            --primary-hover: #1d4ed8;\n" +
+        "            --primary-light: #dbeafe;\n" +
+        "            --secondary: #64748b;\n" +
+        "            --bg-body: #f8fafc;\n" +
+        "            --bg-card: #ffffff;\n" +
+        "            --text-main: #1e293b;\n" +
+        "            --text-muted: #64748b;\n" +
+        "            --success: #22c55e;\n" +
+        "            --danger: #ef4444;\n" +
+        "            --warning: #f59e0b;\n" +
+        "            --info: #3b82f6;\n" +
+        "            --border: #e2e8f0;\n" +
+        "            --shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1);\n" +
+        "        }\n" +
+        "        body.dark-mode {\n" +
+        "            --bg-body: #0f172a;\n" +
+        "            --bg-card: #1e293b;\n" +
+        "            --text-main: #f1f5f9;\n" +
+        "            --text-muted: #94a3b8;\n" +
+        "            --secondary: #94a3b8;\n" +
+        "            --border: #334155;\n" +
+        "            --primary-light: rgba(37, 99, 235, 0.22);\n" +
+        "            --shadow: 0 4px 6px -1px rgb(0 0 0 / 0.45);\n" +
+        "        }\n" +
+        "        * { margin: 0; padding: 0; box-sizing: border-box; font-family: 'Inter', sans-serif; }\n" +
+        "        body {\n" +
+        "            background-color: var(--bg-body);\n" +
+        "            color: var(--text-main);\n" +
+        "            display: flex;\n" +
+        "            min-height: 100vh;\n" +
+        "            overflow-x: hidden;\n" +
+        "            transition: background-color 0.2s ease, color 0.2s ease;\n" +
+        "        }\n" +
+        "        #mobile-header {\n" +
+        "            display: none;\n" +
+        "            width: 100%;\n" +
+        "            background: var(--bg-card);\n" +
+        "            padding: 0.85rem 1.2rem;\n" +
+        "            border-bottom: 1px solid var(--border);\n" +
+        "            align-items: center;\n" +
+        "            justify-content: space-between;\n" +
+        "            position: fixed;\n" +
+        "            top: 0;\n" +
+        "            left: 0;\n" +
+        "            z-index: 1000;\n" +
+        "        }\n" +
+        "        .mobile-toggle-btn {\n" +
+        "            background: transparent;\n" +
+        "            border: none;\n" +
+        "            font-size: 1.4rem;\n" +
+        "            color: var(--primary);\n" +
+        "            cursor: pointer;\n" +
+        "            padding: 4px 8px;\n" +
+        "        }\n" +
+        "        #sidebar-backdrop {\n" +
+        "            display: none;\n" +
+        "            position: fixed;\n" +
+        "            inset: 0;\n" +
+        "            background: rgba(0, 0, 0, 0.45);\n" +
+        "            z-index: 1100;\n" +
+        "        }\n" +
+        "        #login-screen {\n" +
+        "            position: fixed;\n" +
+        "            inset: 0;\n" +
+        "            background: linear-gradient(135deg, var(--primary), #1d4ed8);\n" +
+        "            display: flex; align-items: center; justify-content: center; z-index: 2000;\n" +
+        "            padding: 1rem;\n" +
+        "            overflow-y: auto;\n" +
+        "        }\n" +
+        "        .login-card {\n" +
+        "            background: white;\n" +
+        "            color: #1e293b;\n" +
+        "            padding: 2.25rem;\n" +
+        "            border-radius: 1.5rem;\n" +
+        "            width: 100%;\n" +
+        "            max-width: 440px;\n" +
+        "            text-align: center;\n" +
+        "            box-shadow: 0 20px 25px -5px rgb(0 0 0 / 0.1);\n" +
+        "            margin: auto;\n" +
+        "        }\n" +
+        "        .login-card input {\n" +
+        "            background: white !important;\n" +
+        "            color: #1e293b !important;\n" +
+        "            border-color: #e2e8f0 !important;\n" +
+        "        }\n" +
+        "        nav {\n" +
+        "            width: 280px;\n" +
+        "            background: var(--bg-card);\n" +
+        "            border-right: 1px solid var(--border);\n" +
+        "            display: flex;\n" +
+        "            flex-direction: column;\n" +
+        "            padding: 1.5rem;\n" +
+        "            height: 100vh;\n" +
+        "            position: sticky;\n" +
+        "            top: 0;\n" +
+        "            flex-shrink: 0;\n" +
+        "            z-index: 1200;\n" +
+        "            transition: transform 0.3s ease, background-color 0.2s ease;\n" +
+        "            overflow-y: auto;\n" +
+        "        }\n" +
+        "        .logo { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1.1rem; color: var(--primary); margin-bottom: 2rem; line-height: 1.2; }\n" +
+        "        .nav-links { list-style: none; display: flex; flex-direction: column; gap: 0.5rem; }\n" +
+        "        .nav-item { padding: 0.8rem 1rem; border-radius: 0.75rem; cursor: pointer; color: var(--secondary); transition: all 0.2s; display: flex; align-items: center; gap: 12px; font-weight: 500; font-size: 0.95rem; }\n" +
+        "        .nav-item:hover { background-color: var(--primary-light); color: var(--primary); }\n" +
+        "        .nav-item.active { background-color: var(--primary); color: white; }\n" +
+        "        .nav-chevron { margin-left: auto; font-size: 0.75rem; transition: transform 0.2s ease; }\n" +
+        "        .nav-item.expanded .nav-chevron { transform: rotate(180deg); }\n" +
+        "        .nav-submenu {\n" +
+        "            list-style: none;\n" +
+        "            display: flex;\n" +
+        "            flex-direction: column;\n" +
+        "            gap: 0.25rem;\n" +
+        "            padding-left: 1.4rem;\n" +
+        "            margin-top: -0.15rem;\n" +
+        "            margin-bottom: 0.25rem;\n" +
+        "        }\n" +
+        "        .nav-subitem {\n" +
+        "            padding: 0.6rem 0.9rem;\n" +
+        "            border-radius: 0.6rem;\n" +
+        "            cursor: pointer;\n" +
+        "            color: var(--secondary);\n" +
+        "            font-size: 0.88rem;\n" +
+        "            font-weight: 500;\n" +
+        "            display: flex;\n" +
+        "            align-items: center;\n" +
+        "            justify-content: space-between;\n" +
+        "            transition: all 0.2s;\n" +
+        "            gap: 8px;\n" +
+        "        }\n" +
+        "        .nav-subitem:hover { background-color: var(--primary-light); color: var(--primary); }\n" +
+        "        .nav-subitem.active { background-color: var(--primary-light); color: var(--primary); font-weight: 700; }\n" +
+        "        main { flex: 1; padding: 2rem; overflow-y: auto; min-height: 100vh; width: 100%; }\n" +
+        "        .header-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem; flex-wrap: wrap; gap: 10px; }\n" +
+        "        .toolbar-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-bottom: 1.25rem; }\n" +
+        "        .search-box { position: relative; flex: 1; min-width: 220px; max-width: 400px; }\n" +
+        "        .search-box i.search-icon { position: absolute; left: 14px; top: 50%; transform: translateY(-50%); color: var(--secondary); font-size: 0.9rem; pointer-events: none; }\n" +
+        "        .search-box input[type='text'] { margin-top: 0; padding-left: 2.5rem; padding-right: 2.2rem; background: var(--bg-card); }\n" +
+        "        .search-clear-btn { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); background: transparent; border: none; color: var(--secondary); cursor: pointer; font-size: 0.95rem; padding: 4px 6px; }\n" +
+        "        .search-clear-btn:hover { color: var(--danger); }\n" +
+        "        .filter-select { padding: 0.8rem 1rem; border: 1px solid var(--border); border-radius: 0.6rem; background: var(--bg-card); color: var(--text-main); font-size: 1rem; font-weight: 600; cursor: pointer; min-width: 195px; }\n" +
+        "        .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 1.2rem; margin-bottom: 2rem; }\n" +
+        "        .stat-card { background: var(--bg-card); padding: 1.2rem; border-radius: 1rem; box-shadow: var(--shadow); display: flex; align-items: center; gap: 1rem; border: 1px solid var(--border); }\n" +
+        "        .stat-card.clickable { cursor: pointer; transition: transform 0.15s ease, border-color 0.15s ease; }\n" +
+        "        .stat-card.clickable:hover { transform: translateY(-2px); border-color: var(--primary); }\n" +
+        "        .stat-icon { width: 44px; height: 44px; border-radius: 10px; display: flex; align-items: center; justify-content: center; font-size: 1.1rem; flex-shrink: 0; }\n" +
+        "        .pos-grid { display: grid; grid-template-columns: 1fr 380px; gap: 2rem; align-items: start; }\n" +
+        "        .pos-card { background: var(--bg-card); padding: 2rem; border-radius: 1rem; box-shadow: var(--shadow); border: 1px solid var(--border); }\n" +
+        "        .gallon-row { display: flex; align-items: center; justify-content: space-between; padding: 1rem; border: 1px solid var(--border); border-radius: 0.75rem; margin-bottom: 1rem; gap: 10px; flex-wrap: wrap; }\n" +
+        "        .gallon-row:has(input[type='checkbox']:checked) { border-color: var(--primary); background-color: #f0f7ff; }\n" +
+        "        body.dark-mode .gallon-row:has(input[type='checkbox']:checked) { background-color: rgba(37, 99, 235, 0.14); }\n" +
+        "        .qty-stepper { display: flex; align-items: center; gap: 6px; }\n" +
+        "        .qty-btn { width: 34px; height: 34px; border-radius: 0.5rem; border: 1px solid var(--border); background: var(--bg-body); color: var(--text-main); font-weight: 700; font-size: 1rem; cursor: pointer; display: flex; align-items: center; justify-content: center; }\n" +
+        "        .qty-btn:hover { border-color: var(--primary); color: var(--primary); }\n" +
+        "        .qty-stepper input[type='number'] { width: 66px; margin-top: 0; padding: 0.45rem; text-align: center; }\n" +
+        "        .choice-pills { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin-top: 6px; }\n" +
+        "        .choice-pill { padding: 0.7rem 0.9rem; border: 1px solid var(--border); border-radius: 0.6rem; background: var(--bg-body); color: var(--text-main); font-weight: 600; font-size: 0.88rem; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 6px; transition: all 0.2s; }\n" +
+        "        .choice-pill.active { border-color: var(--primary); background: var(--primary-light); color: var(--primary); }\n" +
+        "        .summary-panel { background: #1e293b; color: white; padding: 2rem; border-radius: 1rem; }\n" +
+        "        .summary-item { display: flex; justify-content: space-between; margin-bottom: 1rem; font-size: 0.95rem; }\n" +
+        "        .summary-total { border-top: 1px solid #334155; margin-top: 1rem; padding-top: 1rem; display: flex; justify-content: space-between; font-size: 1.5rem; font-weight: 700; color: #60a5fa; }\n" +
+        "        .profile-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 1.5rem; align-items: start; }\n" +
+        "        .profile-card { background: var(--bg-card); padding: 1.75rem; border-radius: 1rem; box-shadow: var(--shadow); border: 1px solid var(--border); }\n" +
+        "        .profile-card h3 { margin-bottom: 1rem; display: flex; align-items: center; gap: 8px; font-size: 1.05rem; }\n" +
+        "        .form-group { margin-bottom: 1rem; }\n" +
+        "        .form-group label { display: block; font-weight: 700; font-size: 0.78rem; color: var(--secondary); text-transform: uppercase; }\n" +
+        "        .theme-switcher { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 0.75rem; }\n" +
+        "        .theme-btn { padding: 0.9rem 1rem; border-radius: 0.75rem; border: 2px solid var(--border); background: var(--bg-body); color: var(--text-main); font-weight: 600; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px; transition: all 0.2s; }\n" +
+        "        .theme-btn.active { border-color: var(--primary); background: var(--primary-light); color: var(--primary); }\n" +
+        "        .table-container { background: var(--bg-card); border-radius: 1rem; box-shadow: var(--shadow); overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--border); }\n" +
+        "        table { width: 100%; border-collapse: collapse; text-align: left; min-width: 680px; }\n" +
+        "        th { background: #f1f5f9; padding: 1rem; font-size: 0.8rem; text-transform: uppercase; color: var(--secondary); font-weight: 700; }\n" +
+        "        body.dark-mode th { background: #0f172a; }\n" +
+        "        td { padding: 1rem; border-bottom: 1px solid var(--border); font-size: 0.9rem; vertical-align: middle; }\n" +
+        "        .time-text { color: #475569; font-size: 0.85rem; }\n" +
+        "        body.dark-mode .time-text { color: #cbd5e1; }\n" +
+        "        .history-summary-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; background: var(--bg-card); border: 1px solid var(--border); border-radius: 0.75rem; padding: 0.9rem 1.2rem; margin-bottom: 1rem; font-size: 0.9rem; }\n" +
+        "        .btn { padding: 0.8rem 1.5rem; border-radius: 0.75rem; border: none; font-weight: 600; cursor: pointer; transition: 0.2s; display: inline-flex; align-items: center; gap: 8px; justify-content: center; font-size: 0.95rem; }\n" +
+        "        .btn-primary { background: var(--primary); color: white; }\n" +
+        "        .btn-primary:hover { background: var(--primary-hover); }\n" +
+        "        .btn-outline { background: var(--bg-card); color: var(--text-main); border: 1px solid var(--border); }\n" +
+        "        .btn-outline:hover { background: var(--primary-light); color: var(--primary); border-color: var(--primary); }\n" +
+        "        .btn-delete { color: var(--danger); background: #fee2e2; padding: 6px 12px; border-radius: 6px; border: none; cursor: pointer; font-weight: 600; }\n" +
+        "        .btn-success { background: var(--success); color: white; padding: 6px 12px; border-radius: 6px; border: none; cursor: pointer; font-weight: 600; }\n" +
+        "        .btn-info { background: var(--info); color: white; padding: 6px 12px; border-radius: 6px; border: none; cursor: pointer; font-weight: 600; }\n" +
+        "        input[type='text'], input[type='number'], input[type='password'], input[type='email'], input[type='tel'], textarea, select {\n" +
+        "            width: 100%; padding: 0.8rem; border: 1px solid var(--border); border-radius: 0.6rem; margin-top: 5px; font-size: 1rem; background: var(--bg-card); color: var(--text-main);\n" +
+        "        }\n" +
+        "        select.filter-select { width: auto; margin-top: 0; }\n" +
+        "        .badge { padding: 4px 8px; border-radius: 4px; font-size: 0.7rem; font-weight: 700; display: inline-block; }\n" +
+        "        .badge-paid { background: #dcfce7; color: #166534; }\n" +
+        "        .badge-pending { background: #fef9c3; color: #854d0e; }\n" +
+        "        .badge-delivery { background: #e0f2fe; color: #0369a1; }\n" +
+        "        .badge-cancelled { background: #fee2e2; color: #991b1b; }\n" +
+        "        .hidden { display: none !important; }\n" +
+        "        .chat-container { display: flex; flex-direction: column; height: calc(100vh - 220px); min-height: 480px; max-height: 650px; background: var(--bg-card); border-radius: 1rem; box-shadow: var(--shadow); border: 1px solid var(--border); overflow: hidden; }\n" +
+        "        .chat-header { padding: 1.2rem 1.5rem; background: #f8fafc; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; }\n" +
+        "        body.dark-mode .chat-header { background: #0f172a; }\n" +
+        "        .chat-history { flex: 1; overflow-y: auto; padding: 1.5rem; display: flex; flex-direction: column; gap: 1rem; }\n" +
+        "        .chat-msg { max-width: 85%; padding: 0.85rem 1.2rem; border-radius: 1rem; font-size: 0.92rem; line-height: 1.5; word-break: break-word; }\n" +
+        "        .msg-user { align-self: flex-end; background: var(--primary); color: white; border-bottom-right-radius: 0.25rem; }\n" +
+        "        .msg-bot { align-self: flex-start; background: #f1f5f9; color: var(--text-main); border-bottom-left-radius: 0.25rem; border: 1px solid var(--border); }\n" +
+        "        body.dark-mode .msg-bot { background: #0f172a; }\n" +
+        "        .prompt-chip { background: #eff6ff; color: var(--primary); border: 1px solid #bfdbfe; padding: 6px 14px; border-radius: 20px; font-size: 0.8rem; font-weight: 500; cursor: pointer; transition: all 0.2s; white-space: nowrap; }\n" +
+        "        .prompt-chip:hover { background: var(--primary); color: white; }\n" +
+        "        .chat-input-area { padding: 1rem 1.5rem; border-top: 1px solid var(--border); display: flex; gap: 10px; background: var(--bg-card); }\n" +
+        "        @media (max-width: 992px) { .pos-grid { grid-template-columns: 1fr; } }\n" +
+        "        @media (max-width: 768px) {\n" +
+        "            body { flex-direction: column; }\n" +
+        "            #mobile-header { display: flex; }\n" +
+        "            nav#sidebar { position: fixed; top: 0; left: 0; height: 100vh; transform: translateX(-100%); box-shadow: 0 10px 25px rgba(0, 0, 0, 0.2); }\n" +
+        "            nav#sidebar.open { transform: translateX(0); }\n" +
+        "            #sidebar-backdrop.open { display: block; }\n" +
+        "            main { padding: 1.2rem; padding-top: 5rem; height: auto; min-height: 100vh; }\n" +
+        "            .stats-grid { grid-template-columns: 1fr 1fr; gap: 0.8rem; }\n" +
+        "            .pos-card, .summary-panel, .profile-card { padding: 1.25rem; }\n" +
+        "            .login-card { padding: 1.75rem 1.25rem; }\n" +
+        "            .chat-container { height: calc(100vh - 240px); }\n" +
+        "            .search-box, select.filter-select { max-width: 100%; width: 100%; }\n" +
+        "        }\n" +
+        "        @media (max-width: 480px) { .stats-grid { grid-template-columns: 1fr; } }\n" +
+        "    </style>\n" +
+        "</head>\n";
+
+    private static final String FRONTEND_BODY =
+        "<body>\n" +
+        "    <header id=\"mobile-header\">\n" +
+        "        <div style=\"display:flex; align-items:center; gap: 8px; font-weight:700; color:var(--primary); font-size:1rem;\">\n" +
+        "            <i class=\"fas fa-droplet\"></i> John-Kenneth\n" +
+        "        </div>\n" +
+        "        <button type=\"button\" class=\"mobile-toggle-btn\" onclick=\"toggleMobileSidebar()\" aria-label=\"Toggle Menu\">\n" +
+        "            <i class=\"fas fa-bars\"></i>\n" +
+        "        </button>\n" +
+        "    </header>\n" +
+        "    <div id=\"sidebar-backdrop\" onclick=\"closeMobileSidebar()\"></div>\n" +
+        "    <div id=\"login-screen\">\n" +
+        "        <div class=\"login-card\">\n" +
+        "            <i class=\"fas fa-droplet\" style=\"font-size: 3rem; color: var(--primary); margin-bottom: 1rem;\"></i>\n" +
+        "            <h2 style=\"font-size: 1.5rem; margin-bottom: 0.5rem;\">John-Kenneth</h2>\n" +
+        "            <p style=\"color: #64748b; margin-bottom: 1.75rem;\">Water Refilling Station</p>\n" +
+        "            <form id=\"unified-login-form\" onsubmit=\"handleUnifiedLogin(event)\">\n" +
+        "                <input type=\"text\" id=\"login-user\" placeholder=\"Username or Gmail\" required autocomplete=\"username\">\n" +
+        "                <input type=\"password\" id=\"login-pass\" placeholder=\"Password\" required autocomplete=\"current-password\" style=\"margin-top: 10px;\">\n" +
+        "                <button type=\"submit\" class=\"btn btn-primary\" style=\"width: 100%; margin-top: 20px;\">Login to System</button>\n" +
+        "                <p style=\"margin-top: 14px; font-size: 0.85rem; color: #64748b;\">\n" +
+        "                    Don't have an account? <a href=\"#\" onclick=\"toggleAuthView('register'); return false;\" style=\"color: var(--primary); font-weight: 600;\">Create Account</a>\n" +
+        "                </p>\n" +
+        "            </form>\n" +
+        "            <form id=\"customer-register-form\" class=\"hidden\" onsubmit=\"handleCustomerRegister(event)\">\n" +
+        "                <input type=\"text\" id=\"reg-cust-name\" placeholder=\"Full Name (matches station orders)\" required>\n" +
+        "                <input type=\"text\" id=\"reg-cust-user\" placeholder=\"Username\" required style=\"margin-top: 10px;\">\n" +
+        "                <input type=\"email\" id=\"reg-cust-gmail\" placeholder=\"Gmail (e.g. name@gmail.com)\" required style=\"margin-top: 10px;\">\n" +
+        "                <input type=\"tel\" id=\"reg-cust-phone\" placeholder=\"Phone Number (e.g. 09171234567)\" required style=\"margin-top: 10px;\">\n" +
+        "                <input type=\"text\" id=\"reg-cust-address\" placeholder=\"Delivery Address\" required style=\"margin-top: 10px;\">\n" +
+        "                <input type=\"password\" id=\"reg-cust-pass\" placeholder=\"Password\" required style=\"margin-top: 10px;\">\n" +
+        "                <button type=\"submit\" class=\"btn btn-primary\" style=\"width: 100%; margin-top: 20px;\">Create Account</button>\n" +
+        "                <p style=\"margin-top: 14px; font-size: 0.85rem; color: #64748b;\">\n" +
+        "                    Already have an account? <a href=\"#\" onclick=\"toggleAuthView('login'); return false;\" style=\"color: var(--primary); font-weight: 600;\">Back to Login</a>\n" +
+        "                </p>\n" +
+        "            </form>\n" +
+        "        </div>\n" +
+        "    </div>\n" +
+        "    <nav id=\"sidebar\" class=\"hidden\">\n" +
+        "        <div class=\"logo\">\n" +
+        "            <i class=\"fas fa-faucet-drip\"></i>\n" +
+        "            <span>John-Kenneth<br><small id=\"sidebar-role-label\" style=\"font-weight:400; font-size: 0.7rem; color: var(--secondary);\">Water Refilling Station</small></span>\n" +
+        "        </div>\n" +
+        "        <ul class=\"nav-links\" id=\"admin-nav-links\">\n" +
+        "            <li class=\"nav-item active\" id=\"admin-nav-dashboard\" onclick=\"showSection('dashboard', this)\"><i class=\"fas fa-chart-pie\"></i> Dashboard</li>\n" +
+        "            <li class=\"nav-item\" onclick=\"showSection('pos', this)\"><i class=\"fas fa-cash-register\"></i> Refilling POS</li>\n" +
+        "            <li class=\"nav-item\" id=\"nav-admin-orders\" onclick=\"showSection('admin-orders', this)\">\n" +
+        "                <i class=\"fas fa-truck-fast\"></i> Online Orders\n" +
+        "                <span class=\"badge badge-pending\" id=\"badge-pending-orders\" style=\"margin-left:auto;\">0</span>\n" +
+        "            </li>\n" +
+        "            <li class=\"nav-item\" id=\"admin-nav-customers\" onclick=\"showSection('customers', this)\"><i class=\"fas fa-user-group\"></i> Customers</li>\n" +
+        "            <li class=\"nav-item\" onclick=\"showSection('johnken', this)\"><i class=\"fas fa-robot\"></i> JohnKen AI</li>\n" +
+        "        </ul>\n" +
+        "        <ul class=\"nav-links hidden\" id=\"customer-nav-links\">\n" +
+        "            <li class=\"nav-item active\" id=\"cust-nav-dashboard\" onclick=\"showSection('cust-dashboard', this)\"><i class=\"fas fa-chart-pie\"></i> Dashboard</li>\n" +
+        "            <li class=\"nav-item\" id=\"cust-nav-order-toggle\" onclick=\"toggleCustOrderMenu(this)\">\n" +
+        "                <i class=\"fas fa-cart-plus\"></i> Order Water\n" +
+        "                <i class=\"fas fa-chevron-down nav-chevron\"></i>\n" +
+        "            </li>\n" +
+        "            <ul id=\"cust-order-submenu\" class=\"nav-submenu hidden\">\n" +
+        "                <li class=\"nav-subitem active\" id=\"subnav-cust-place\" onclick=\"selectCustOrderTab('place')\"><span>Place Order</span></li>\n" +
+        "                <li class=\"nav-subitem\" id=\"subnav-cust-requests\" onclick=\"selectCustOrderTab('requests')\">\n" +
+        "                    <span>Recent Order Requests</span>\n" +
+        "                    <span class=\"badge badge-pending\" id=\"badge-count-cust-requests\">0</span>\n" +
+        "                </li>\n" +
+        "            </ul>\n" +
+        "            <li class=\"nav-item\" id=\"cust-nav-history\" onclick=\"showSection('cust-history', this)\"><i class=\"fas fa-clock-rotate-left\"></i> Order History</li>\n" +
+        "            <li class=\"nav-item\" id=\"cust-nav-profile\" onclick=\"showSection('cust-profile', this)\"><i class=\"fas fa-user-gear\"></i> Profile</li>\n" +
+        "        </ul>\n" +
+        "        <div id=\"admin-footer-links\" style=\"margin-top: auto; padding-top: 1rem;\">\n" +
+        "            <li class=\"nav-item\" onclick=\"exportToExcel()\" style=\"color: var(--success);\"><i class=\"fas fa-file-excel\"></i> Export to Excel</li>\n" +
+        "            <li class=\"nav-item\" onclick=\"exportToNotepad()\" style=\"color: #6366f1;\"><i class=\"fas fa-file-lines\"></i> Export to Notepad</li>\n" +
+        "            <li class=\"nav-item\" onclick=\"logoutSystem()\" style=\"color: var(--danger);\"><i class=\"fas fa-power-off\"></i> Logout</li>\n" +
+        "        </div>\n" +
+        "        <div id=\"customer-footer-links\" class=\"hidden\" style=\"margin-top: auto; padding-top: 1rem;\">\n" +
+        "            <li class=\"nav-item\" onclick=\"exportCustomerHistory()\" style=\"color: #6366f1;\"><i class=\"fas fa-file-lines\"></i> Export My History</li>\n" +
+        "            <li class=\"nav-item\" onclick=\"logoutSystem()\" style=\"color: var(--danger);\"><i class=\"fas fa-power-off\"></i> Logout</li>\n" +
+        "        </div>\n" +
+        "    </nav>\n" +
+        "    <main id=\"main-content\" class=\"hidden\">\n" +
+        "        <section id=\"dashboard-section\">\n" +
+        "            <div class=\"header-bar\">\n" +
+        "                <h2>Dashboard Overview</h2>\n" +
+        "                <span id=\"live-date\" class=\"badge\" style=\"background:#e2e8f0; color:#475569\"></span>\n" +
+        "            </div>\n" +
+        "            <div class=\"stats-grid\">\n" +
+        "                <div class=\"stat-card\">\n" +
+        "                    <div class=\"stat-icon\" style=\"background:#dcfce7; color:#166534\"><i class=\"fas fa-money-bill-trend-up\"></i></div>\n" +
+        "                    <div><p style=\"font-size: 0.7rem; font-weight: 700;\">LIFETIME SALES</p><h3 id=\"dash-sales\">&#8369; 0.00</h3></div>\n" +
+        "                </div>\n" +
+        "                <div class=\"stat-card\">\n" +
+        "                    <div class=\"stat-icon\" style=\"background:#dbeafe; color:#1e40af\"><i class=\"fas fa-bottle-water\"></i></div>\n" +
+        "                    <div><p style=\"font-size: 0.7rem; font-weight: 700;\">LIFETIME REFILLS</p><h3 id=\"dash-refills\">0</h3></div>\n" +
+        "                </div>\n" +
+        "                <div class=\"stat-card clickable\" onclick=\"showSection('customers', document.getElementById('admin-nav-customers'))\">\n" +
+        "                    <div class=\"stat-icon\" style=\"background:#e0e7ff; color:#4338ca\"><i class=\"fas fa-user-group\"></i></div>\n" +
+        "                    <div><p style=\"font-size: 0.7rem; font-weight: 700;\">TOTAL CUSTOMERS</p><h3 id=\"dash-customers\">0</h3></div>\n" +
+        "                </div>\n" +
+        "                <div class=\"stat-card clickable\" onclick=\"showSection('admin-orders', document.getElementById('nav-admin-orders'))\">\n" +
+        "                    <div class=\"stat-icon\" style=\"background:#fef9c3; color:#854d0e\"><i class=\"fas fa-truck-fast\"></i></div>\n" +
+        "                    <div><p style=\"font-size: 0.7rem; font-weight: 700;\">PENDING ORDERS</p><h3 id=\"dash-pending-orders\">0</h3></div>\n" +
+        "                </div>\n" +
+        "            </div>\n" +
+        "            <div id=\"dash-pending-orders-wrap\" class=\"hidden\" style=\"margin-bottom: 2rem;\">\n" +
+        "                <div style=\"display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; flex-wrap: wrap; gap: 8px;\">\n" +
+        "                    <h3 style=\"display:flex; align-items:center; gap:8px;\"><span class=\"badge badge-pending\">Live</span> Incoming Customer Orders</h3>\n" +
+        "                    <button type=\"button\" class=\"btn btn-outline\" style=\"padding: 6px 12px; font-size: 0.82rem;\" onclick=\"showSection('admin-orders', document.getElementById('nav-admin-orders'))\">Manage All Orders <i class=\"fas fa-arrow-right\"></i></button>\n" +
+        "                </div>\n" +
+        "                <div class=\"table-container\">\n" +
+        "                    <table>\n" +
+        "                        <thead><tr><th>Customer &amp; Contact</th><th>Date &amp; Time</th><th>Order Details</th><th>Total</th><th>Status</th><th style=\"text-align:right;\">Action</th></tr></thead>\n" +
+        "                        <tbody id=\"dash-pending-orders-body\"></tbody>\n" +
+        "                    </table>\n" +
+        "                </div>\n" +
+        "            </div>\n" +
+        "            <h3 style=\"margin-bottom: 1rem;\">Recent Transactions</h3>\n" +
+        "            <div class=\"table-container\">\n" +
+        "                <table>\n" +
+        "                    <thead><tr><th>Customer</th><th>Date &amp; Time</th><th>Items</th><th>Total</th><th>Status</th></tr></thead>\n" +
+        "                    <tbody id=\"dash-history-body\"></tbody>\n" +
+        "                </table>\n" +
+        "            </div>\n" +
+        "        </section>\n" +
+        "        <section id=\"pos-section\" class=\"hidden\">\n" +
+        "            <div class=\"header-bar\"><h2>New Refill</h2></div>\n" +
+        "            <div class=\"pos-grid\">\n" +
+        "                <div class=\"pos-card\">\n" +
+        "                    <label style=\"font-weight: 700; font-size: 0.8rem;\">CUSTOMER NAME</label>\n" +
+        "                    <input type=\"text\" id=\"pos-name\" placeholder=\"Enter name...\">\n" +
+        "                    <div style=\"margin-top: 1.5rem;\">\n" +
+        "                        <div class=\"gallon-row\">\n" +
+        "                            <div style=\"display:flex; align-items:center;\"><input type=\"checkbox\" id=\"check-round\" onchange=\"calcPOS()\"> <b style=\"margin-left:10px;\">Round Gallon</b></div>\n" +
+        "                            <input type=\"number\" id=\"qty-round\" value=\"0\" min=\"0\" style=\"width: 80px;\" oninput=\"calcPOS()\">\n" +
+        "                        </div>\n" +
+        "                        <div class=\"gallon-row\">\n" +
+        "                            <div style=\"display:flex; align-items:center;\"><input type=\"checkbox\" id=\"check-slim\" onchange=\"calcPOS()\"> <b style=\"margin-left:10px;\">Slim Gallon</b></div>\n" +
+        "                            <input type=\"number\" id=\"qty-slim\" value=\"0\" min=\"0\" style=\"width: 80px;\" oninput=\"calcPOS()\">\n" +
+        "                        </div>\n" +
+        "                    </div>\n" +
+        "                    <label style=\"font-weight: 700; font-size: 0.8rem;\">CASH TENDERED</label>\n" +
+        "                    <input type=\"number\" id=\"pos-cash\" placeholder=\"0.00\" oninput=\"calcPOS()\">\n" +
+        "                </div>\n" +
+        "                <div class=\"summary-panel\">\n" +
+        "                    <h3>Summary</h3>\n" +
+        "                    <div class=\"summary-item\" style=\"margin-top:1.5rem;\"><span>Subtotal:</span><span id=\"sum-total\">&#8369; 0.00</span></div>\n" +
+        "                    <div class=\"summary-total\"><span>TOTAL:</span><span id=\"sum-grand\">&#8369; 0.00</span></div>\n" +
+        "                    <div class=\"summary-item\" id=\"change-box\" style=\"margin-top:1.5rem; font-size:1.2rem; color:#4ade80;\"><span>Change:</span><span id=\"sum-change\">&#8369; 0.00</span></div>\n" +
+        "                    <button class=\"btn btn-primary\" style=\"width:100%; margin-top: 2rem;\" onclick=\"processSale()\">FINALIZE SALE</button>\n" +
+        "                </div>\n" +
+        "            </div>\n" +
+        "        </section>\n" +
+        "        <section id=\"admin-orders-section\" class=\"hidden\">\n" +
+        "            <div class=\"header-bar\">\n" +
+        "                <div><h2>Customer Online Orders</h2><p style=\"color: var(--secondary); font-size: 0.85rem; margin-top: 4px;\">Manage orders submitted by customers from their dashboard</p></div>\n" +
+        "            </div>\n" +
+        "            <div class=\"toolbar-row\">\n" +
+        "                <select id=\"admin-order-filter\" class=\"filter-select\" onchange=\"renderAdminUI()\">\n" +
+        "                    <option value=\"all\">All Orders</option>\n" +
+        "                    <option value=\"Pending\">Pending Only</option>\n" +
+        "                    <option value=\"Out for Delivery\">Out for Delivery</option>\n" +
+        "                    <option value=\"Completed\">Completed</option>\n" +
+        "                    <option value=\"Cancelled\">Cancelled</option>\n" +
+        "                </select>\n" +
+        "                <div class=\"search-box\">\n" +
+        "                    <i class=\"fas fa-search search-icon\"></i>\n" +
+        "                    <input type=\"text\" id=\"admin-order-search\" placeholder=\"Search customer name (e.g. J or Ju)...\" oninput=\"renderAdminUI()\" autocomplete=\"off\">\n" +
+        "                    <button type=\"button\" id=\"admin-order-search-clear\" class=\"search-clear-btn hidden\" onclick=\"clearAdminOrderSearch()\" aria-label=\"Clear search\"><i class=\"fas fa-times\"></i></button>\n" +
+        "                </div>\n" +
+        "            </div>\n" +
+        "            <div class=\"table-container\">\n" +
+        "                <table>\n" +
+        "                    <thead><tr><th>Customer &amp; Contact</th><th>Date &amp; Time</th><th>Order Details</th><th>Total</th><th>Status</th><th style=\"text-align:right;\">Action</th></tr></thead>\n" +
+        "                    <tbody id=\"admin-orders-body\"></tbody>\n" +
+        "                </table>\n" +
+        "            </div>\n" +
+        "        </section>\n" +
+        "        <section id=\"customers-section\" class=\"hidden\">\n" +
+        "            <div class=\"header-bar\"><h2>Customer Database</h2></div>\n" +
+        "            <div class=\"toolbar-row\">\n" +
+        "                <div class=\"search-box\">\n" +
+        "                    <i class=\"fas fa-search search-icon\"></i>\n" +
+        "                    <input type=\"text\" id=\"cust-search\" placeholder=\"Search customer name (e.g. J or Ju)...\" oninput=\"renderAdminUI()\" autocomplete=\"off\">\n" +
+        "                    <button type=\"button\" id=\"cust-search-clear\" class=\"search-clear-btn hidden\" onclick=\"clearCustSearch()\" aria-label=\"Clear search\"><i class=\"fas fa-times\"></i></button>\n" +
+        "                </div>\n" +
+        "            </div>\n" +
+        "            <div class=\"table-container\">\n" +
+        "                <table>\n" +
+        "                    <thead><tr><th>Name</th><th>Date &amp; Time</th><th>Round</th><th>Slim</th><th>Total Amount</th><th>Cash Tendered</th><th>Total Change</th><th style=\"text-align:right;\">Action</th></tr></thead>\n" +
+        "                    <tbody id=\"cust-table-body\"></tbody>\n" +
+        "                </table>\n" +
+        "            </div>\n" +
+        "        </section>\n" +
+        "        <section id=\"johnken-section\" class=\"hidden\">\n" +
+        "            <div class=\"header-bar\">\n" +
+        "                <div><h2><i class=\"fas fa-robot\" style=\"color: var(--primary); margin-right: 10px;\"></i>JohnKen AI</h2><p style=\"color: var(--secondary); font-size: 0.85rem; margin-top: 4px;\">Station Assistant for sales analytics, reports, and online order tracking</p></div>\n" +
+        "                <span class=\"badge badge-paid\" style=\"padding: 6px 12px;\"><i class=\"fas fa-circle\" style=\"font-size: 0.5rem; vertical-align: middle; margin-right: 4px;\"></i> Online</span>\n" +
+        "            </div>\n" +
+        "            <div style=\"display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 1.2rem;\">\n" +
+        "                <button type=\"button\" class=\"prompt-chip\" onclick=\"askJohnKen('Give me a full station summary')\">&#128202; Station Summary</button>\n" +
+        "                <button type=\"button\" class=\"prompt-chip\" onclick=\"askJohnKen('How much are sales today?')\">&#128176; Today's Sales</button>\n" +
+        "                <button type=\"button\" class=\"prompt-chip\" onclick=\"askJohnKen('How many pending online orders?')\">&#128230; Pending Orders</button>\n" +
+        "                <button type=\"button\" class=\"prompt-chip\" onclick=\"askJohnKen('Who is our top customer?')\">&#127942; Top Customer</button>\n" +
+        "                <button type=\"button\" class=\"prompt-chip\" onclick=\"askJohnKen('How many round vs slim gallons sold?')\">&#129524; Gallon Types</button>\n" +
+        "            </div>\n" +
+        "            <div class=\"chat-container\">\n" +
+        "                <div class=\"chat-header\">\n" +
+        "                    <div style=\"display:flex; align-items:center; gap: 10px;\">\n" +
+        "                        <div style=\"width: 36px; height: 36px; border-radius: 50%; background: var(--primary-light); color: var(--primary); display:flex; align-items:center; justify-content:center;\"><i class=\"fas fa-robot\"></i></div>\n" +
+        "                        <div><b style=\"font-size: 0.95rem;\">JohnKen</b><div style=\"font-size: 0.75rem; color: var(--secondary);\">Water Station Knowledge Assistant</div></div>\n" +
+        "                    </div>\n" +
+        "                    <button class=\"btn\" style=\"padding: 6px 12px; font-size: 0.8rem; background: #f1f5f9; color: var(--secondary);\" onclick=\"clearChat()\"><i class=\"fas fa-eraser\"></i> Clear</button>\n" +
+        "                </div>\n" +
+        "                <div class=\"chat-history\" id=\"chat-stream\">\n" +
+        "                    <div class=\"chat-msg msg-bot\">Hello! I am <b>JohnKen</b>, your water refilling station assistant. &#128075;<br><br>Ask me anything about your business records, for example:<ul style=\"margin-left: 20px; margin-top: 6px;\"><li><i>\"How much sales did we make today?\"</i></li><li><i>\"How many pending online orders?\"</i></li><li><i>\"Give me a complete sales and refill summary\"</i></li><li><i>\"How much did customer [name] buy?\"</i></li></ul></div>\n" +
+        "                </div>\n" +
+        "                <form class=\"chat-input-area\" onsubmit=\"submitJohnKen(event)\">\n" +
+        "                    <input type=\"text\" id=\"chat-user-input\" placeholder=\"Ask JohnKen a question about your sales...\" autocomplete=\"off\">\n" +
+        "                    <button type=\"submit\" class=\"btn btn-primary\" style=\"padding: 0 1.5rem;\"><i class=\"fas fa-paper-plane\"></i></button>\n" +
+        "                </form>\n" +
+        "            </div>\n" +
+        "        </section>\n" +
+        "        <section id=\"cust-dashboard-section\" class=\"hidden\">\n" +
+        "            <div class=\"header-bar\">\n" +
+        "                <div><h2>Welcome, <span id=\"cust-welcome-name\">Customer</span></h2><p style=\"color: var(--secondary); font-size: 0.85rem; margin-top: 4px;\">Your personal water refilling order overview</p></div>\n" +
+        "                <div style=\"display:flex; align-items:center; gap: 10px; flex-wrap:wrap;\">\n" +
+        "                    <span id=\"cust-dash-date\" class=\"badge\" style=\"background:#e2e8f0; color:#475569\"></span>\n" +
+        "                    <button type=\"button\" class=\"btn btn-primary\" style=\"padding: 0.55rem 1.1rem; font-size: 0.85rem;\" onclick=\"selectCustOrderTab('place')\"><i class=\"fas fa-cart-plus\"></i> Order Water</button>\n" +
+        "                </div>\n" +
+        "            </div>\n" +
+        "            <div class=\"stats-grid\">\n" +
+        "                <div class=\"stat-card\"><div class=\"stat-icon\" style=\"background:#dbeafe; color:#1e40af\"><i class=\"fas fa-bottle-water\"></i></div><div><p style=\"font-size: 0.7rem; font-weight: 700;\">TOTAL ROUND GALLONS</p><h3 id=\"cust-dash-round\">0</h3></div></div>\n" +
+        "                <div class=\"stat-card\"><div class=\"stat-icon\" style=\"background:#e0e7ff; color:#4338ca\"><i class=\"fas fa-prescription-bottle\"></i></div><div><p style=\"font-size: 0.7rem; font-weight: 700;\">TOTAL SLIM GALLONS</p><h3 id=\"cust-dash-slim\">0</h3></div></div>\n" +
+        "                <div class=\"stat-card\"><div class=\"stat-icon\" style=\"background:#dcfce7; color:#166534\"><i class=\"fas fa-money-bill-wave\"></i></div><div><p style=\"font-size: 0.7rem; font-weight: 700;\">TOTAL CASH PAID</p><h3 id=\"cust-dash-cash\">&#8369; 0.00</h3></div></div>\n" +
+        "            </div>\n" +
+        "            <div id=\"cust-active-orders-wrap\" class=\"hidden\" style=\"margin-bottom: 2rem;\">\n" +
+        "                <div style=\"display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; flex-wrap: wrap; gap: 8px;\">\n" +
+        "                    <h3>Active Order Requests</h3>\n" +
+        "                    <button type=\"button\" class=\"btn btn-outline\" style=\"padding: 6px 12px; font-size: 0.82rem;\" onclick=\"selectCustOrderTab('requests')\">Manage Requests <i class=\"fas fa-arrow-right\"></i></button>\n" +
+        "                </div>\n" +
+        "                <div class=\"table-container\">\n" +
+        "                    <table>\n" +
+        "                        <thead><tr><th>Date &amp; Time</th><th>Delivery / Method</th><th>Items</th><th>Total</th><th>Status</th><th style=\"text-align:right;\">Action</th></tr></thead>\n" +
+        "                        <tbody id=\"cust-active-orders-body\"></tbody>\n" +
+        "                    </table>\n" +
+        "                </div>\n" +
+        "            </div>\n" +
+        "            <div style=\"display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; flex-wrap: wrap; gap: 8px;\">\n" +
+        "                <h3>Recent Transactions</h3>\n" +
+        "                <button type=\"button\" class=\"btn btn-outline\" style=\"padding: 6px 12px; font-size: 0.82rem;\" onclick=\"showSection('cust-history', document.getElementById('cust-nav-history'))\">View Full History <i class=\"fas fa-arrow-right\"></i></button>\n" +
+        "            </div>\n" +
+        "            <div class=\"table-container\">\n" +
+        "                <table>\n" +
+        "                    <thead><tr><th>Date &amp; Time</th><th>Order / Details</th><th>Gallons / Units</th><th>Amount</th><th>Status</th></tr></thead>\n" +
+        "                    <tbody id=\"cust-dash-recent-body\"></tbody>\n" +
+        "                </table>\n" +
+        "            </div>\n" +
+        "        </section>\n" +
+        "        <section id=\"cust-order-section\" class=\"hidden\">\n" +
+        "            <div class=\"header-bar\"><div><h2>Order Water</h2><p style=\"color: var(--secondary); font-size: 0.85rem; margin-top: 4px;\">&#8369; 20.00 per gallon &mdash; place a new order or check your recent order requests</p></div></div>\n" +
+        "            <div class=\"toolbar-row\">\n" +
+        "                <select id=\"cust-order-filter-select\" class=\"filter-select\" onchange=\"selectCustOrderTab(this.value)\">\n" +
+        "                    <option value=\"place\">Place Order</option>\n" +
+        "                    <option value=\"requests\">Recent Order Requests</option>\n" +
+        "                </select>\n" +
+        "            </div>\n" +
+        "            <div id=\"cust-order-view-place\">\n" +
+        "                <div class=\"pos-grid\">\n" +
+        "                    <div class=\"pos-card\">\n" +
+        "                        <label style=\"font-weight: 700; font-size: 0.8rem; color: var(--secondary);\">SELECT GALLONS</label>\n" +
+        "                        <div style=\"margin-top: 0.75rem;\">\n" +
+        "                            <div class=\"gallon-row\">\n" +
+        "                                <div style=\"display:flex; align-items:center;\"><input type=\"checkbox\" id=\"cust-check-round\" onchange=\"calcCustomerOrder()\"><div style=\"margin-left:10px;\"><b>Round Gallon</b><div style=\"font-size:0.75rem; color:var(--secondary);\">&#8369; 20.00 / refill</div></div></div>\n" +
+        "                                <div class=\"qty-stepper\"><button type=\"button\" class=\"qty-btn\" onclick=\"stepCustomerQty('round', -1)\">-</button><input type=\"number\" id=\"cust-qty-round\" value=\"0\" min=\"0\" oninput=\"syncCustomerCheckbox('round')\"><button type=\"button\" class=\"qty-btn\" onclick=\"stepCustomerQty('round', 1)\">+</button></div>\n" +
+        "                            </div>\n" +
+        "                            <div class=\"gallon-row\">\n" +
+        "                                <div style=\"display:flex; align-items:center;\"><input type=\"checkbox\" id=\"cust-check-slim\" onchange=\"calcCustomerOrder()\"><div style=\"margin-left:10px;\"><b>Slim Gallon</b><div style=\"font-size:0.75rem; color:var(--secondary);\">&#8369; 20.00 / refill</div></div></div>\n" +
+        "                                <div class=\"qty-stepper\"><button type=\"button\" class=\"qty-btn\" onclick=\"stepCustomerQty('slim', -1)\">-</button><input type=\"number\" id=\"cust-qty-slim\" value=\"0\" min=\"0\" oninput=\"syncCustomerCheckbox('slim')\"><button type=\"button\" class=\"qty-btn\" onclick=\"stepCustomerQty('slim', 1)\">+</button></div>\n" +
+        "                            </div>\n" +
+        "                        </div>\n" +
+        "                        <div class=\"form-group\" style=\"margin-top: 1.25rem;\">\n" +
+        "                            <label>Fulfillment Method</label>\n" +
+        "                            <div class=\"choice-pills\">\n" +
+        "                                <button type=\"button\" id=\"pill-fulfill-delivery\" class=\"choice-pill active\" onclick=\"setOrderFulfillment('Delivery')\"><i class=\"fas fa-truck\"></i> Delivery</button>\n" +
+        "                                <button type=\"button\" id=\"pill-fulfill-pickup\" class=\"choice-pill\" onclick=\"setOrderFulfillment('Pick-up')\"><i class=\"fas fa-store\"></i> Station Pick-up</button>\n" +
+        "                            </div>\n" +
+        "                        </div>\n" +
+        "                        <div id=\"cust-delivery-fields\"><div class=\"form-group\"><label>Delivery Address</label><input type=\"text\" id=\"cust-order-address\" placeholder=\"Enter complete delivery address\"></div></div>\n" +
+        "                        <div class=\"form-group\"><label>Contact Phone Number</label><input type=\"tel\" id=\"cust-order-phone\" placeholder=\"09XX XXX XXXX\"></div>\n" +
+        "                        <div class=\"form-group\"><label>Payment Method</label><div class=\"choice-pills\"><button type=\"button\" class=\"choice-pill active\" style=\"cursor: default;\"><i class=\"fas fa-money-bill\"></i> Cash (On Delivery / Pick-up)</button></div></div>\n" +
+        "                        <div class=\"form-group\" style=\"margin-bottom: 0;\"><label>Order Notes (Optional)</label><input type=\"text\" id=\"cust-order-note\" placeholder=\"e.g. Gate color, bring bottle caps...\"></div>\n" +
+        "                    </div>\n" +
+        "                    <div class=\"summary-panel\">\n" +
+        "                        <h3>Order Summary</h3>\n" +
+        "                        <div class=\"summary-item\" style=\"margin-top:1.5rem;\"><span>Round Gallons (<span id=\"cust-sum-round-qty\">0</span>):</span><span id=\"cust-sum-round-amt\">&#8369; 0.00</span></div>\n" +
+        "                        <div class=\"summary-item\"><span>Slim Gallons (<span id=\"cust-sum-slim-qty\">0</span>):</span><span id=\"cust-sum-slim-amt\">&#8369; 0.00</span></div>\n" +
+        "                        <div class=\"summary-item\"><span>Fulfillment:</span><span id=\"cust-sum-fulfill\">Delivery</span></div>\n" +
+        "                        <div class=\"summary-item\"><span>Payment:</span><span>Cash</span></div>\n" +
+        "                        <div class=\"summary-total\"><span>TOTAL:</span><span id=\"cust-sum-grand\">&#8369; 0.00</span></div>\n" +
+        "                        <button type=\"button\" class=\"btn btn-primary\" style=\"width:100%; margin-top: 2rem;\" onclick=\"submitCustomerOrder()\"><i class=\"fas fa-paper-plane\"></i> PLACE ORDER</button>\n" +
+        "                    </div>\n" +
+        "                </div>\n" +
+        "            </div>\n" +
+        "            <div id=\"cust-order-view-requests\" class=\"hidden\">\n" +
+        "                <div style=\"display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; flex-wrap: wrap; gap: 8px;\">\n" +
+        "                    <h3>My Recent Order Requests</h3>\n" +
+        "                    <button type=\"button\" class=\"btn btn-primary\" style=\"padding: 0.55rem 1rem; font-size: 0.85rem;\" onclick=\"selectCustOrderTab('place')\"><i class=\"fas fa-plus\"></i> New Order</button>\n" +
+        "                </div>\n" +
+        "                <div class=\"table-container\">\n" +
+        "                    <table>\n" +
+        "                        <thead><tr><th>Date &amp; Time</th><th>Delivery / Method</th><th>Items</th><th>Total</th><th>Status</th><th style=\"text-align:right;\">Action</th></tr></thead>\n" +
+        "                        <tbody id=\"cust-order-requests-body\"></tbody>\n" +
+        "                    </table>\n" +
+        "                </div>\n" +
+        "            </div>\n" +
+        "        </section>\n" +
+        "        <section id=\"cust-history-section\" class=\"hidden\">\n" +
+        "            <div class=\"header-bar\">\n" +
+        "                <div><h2>My Order History</h2><p style=\"color: var(--secondary); font-size: 0.85rem; margin-top: 4px;\">Complete record of your refills and online order requests</p></div>\n" +
+        "                <button type=\"button\" class=\"btn btn-outline\" onclick=\"exportCustomerHistory()\" style=\"padding: 0.65rem 1.1rem; font-size: 0.85rem;\"><i class=\"fas fa-download\"></i> Export Statement</button>\n" +
+        "            </div>\n" +
+        "            <div class=\"toolbar-row\">\n" +
+        "                <select id=\"cust-hist-status\" class=\"filter-select\" onchange=\"renderCustomerUI()\">\n" +
+        "                    <option value=\"all\">All Records</option>\n" +
+        "                    <option value=\"Pending\">Pending Orders</option>\n" +
+        "                    <option value=\"Out for Delivery\">Out for Delivery</option>\n" +
+        "                    <option value=\"Paid\">Paid Only</option>\n" +
+        "                    <option value=\"Cancelled\">Cancelled</option>\n" +
+        "                </select>\n" +
+        "                <div class=\"search-box\">\n" +
+        "                    <i class=\"fas fa-search search-icon\"></i>\n" +
+        "                    <input type=\"text\" id=\"cust-hist-search\" placeholder=\"Search by date, status, or note...\" oninput=\"renderCustomerUI()\" autocomplete=\"off\">\n" +
+        "                    <button type=\"button\" id=\"cust-hist-search-clear\" class=\"search-clear-btn hidden\" onclick=\"clearCustHistSearch()\" aria-label=\"Clear search\"><i class=\"fas fa-times\"></i></button>\n" +
+        "                </div>\n" +
+        "            </div>\n" +
+        "            <div class=\"history-summary-bar\">\n" +
+        "                <span>Showing <b id=\"cust-hist-count\">0</b> record(s)</span>\n" +
+        "                <span>Filtered Total: <b id=\"cust-hist-total\" style=\"color: var(--primary);\">&#8369; 0.00</b></span>\n" +
+        "            </div>\n" +
+        "            <div class=\"table-container\">\n" +
+        "                <table>\n" +
+        "                    <thead><tr><th>Date &amp; Time</th><th>Order / Activity</th><th>Gallons / Units</th><th>Amount</th><th>Status</th><th style=\"text-align:right;\">Action</th></tr></thead>\n" +
+        "                    <tbody id=\"cust-history-body\"></tbody>\n" +
+        "                </table>\n" +
+        "            </div>\n" +
+        "        </section>\n" +
+        "        <section id=\"cust-profile-section\" class=\"hidden\">\n" +
+        "            <div class=\"header-bar\"><div><h2>My Profile &amp; Settings</h2><p style=\"color: var(--secondary); font-size: 0.85rem; margin-top: 4px;\">Manage your account details, contact info, password, and display theme</p></div></div>\n" +
+        "            <div class=\"profile-grid\">\n" +
+        "                <div class=\"profile-card\">\n" +
+        "                    <h3><i class=\"fas fa-id-card\" style=\"color: var(--primary);\"></i> Account Information</h3>\n" +
+        "                    <form onsubmit=\"saveCustomerProfile(event)\">\n" +
+        "                        <div class=\"form-group\"><label>Full Name (Order Match Name)</label><input type=\"text\" id=\"prof-fullname\" required><small style=\"color: var(--secondary); font-size: 0.75rem;\">Matches station POS records under this name.</small></div>\n" +
+        "                        <div class=\"form-group\"><label>Username</label><input type=\"text\" id=\"prof-username\" required></div>\n" +
+        "                        <div class=\"form-group\"><label>Gmail</label><input type=\"email\" id=\"prof-gmail\" placeholder=\"example@gmail.com\" required></div>\n" +
+        "                        <div class=\"form-group\"><label>Phone Number</label><input type=\"tel\" id=\"prof-phone\" placeholder=\"09171234567\" required></div>\n" +
+        "                        <div class=\"form-group\"><label>Delivery Address</label><input type=\"text\" id=\"prof-address\" placeholder=\"House No., Street, Barangay, City\" required></div>\n" +
+        "                        <button type=\"submit\" class=\"btn btn-primary\" style=\"width: 100%; margin-top: 0.5rem;\"><i class=\"fas fa-save\"></i> Save Profile</button>\n" +
+        "                    </form>\n" +
+        "                </div>\n" +
+        "                <div style=\"display: flex; flex-direction: column; gap: 1.5rem;\">\n" +
+        "                    <div class=\"profile-card\">\n" +
+        "                        <h3><i class=\"fas fa-lock\" style=\"color: var(--primary);\"></i> Change Password</h3>\n" +
+        "                        <form onsubmit=\"changeCustomerPassword(event)\">\n" +
+        "                            <div class=\"form-group\"><label>Current Password</label><input type=\"password\" id=\"prof-curr-pass\" placeholder=\"Enter current password\" required></div>\n" +
+        "                            <div class=\"form-group\"><label>New Password</label><input type=\"password\" id=\"prof-new-pass\" placeholder=\"Enter new password\" required></div>\n" +
+        "                            <div class=\"form-group\"><label>Confirm New Password</label><input type=\"password\" id=\"prof-conf-pass\" placeholder=\"Confirm new password\" required></div>\n" +
+        "                            <button type=\"submit\" class=\"btn btn-primary\" style=\"width: 100%; margin-top: 0.5rem;\"><i class=\"fas fa-key\"></i> Update Password</button>\n" +
+        "                        </form>\n" +
+        "                    </div>\n" +
+        "                    <div class=\"profile-card\">\n" +
+        "                        <h3><i class=\"fas fa-circle-half-stroke\" style=\"color: var(--primary);\"></i> Display Theme</h3>\n" +
+        "                        <p style=\"font-size: 0.85rem; color: var(--secondary);\">Choose between White Mode and Dark Mode for your dashboard.</p>\n" +
+        "                        <div class=\"theme-switcher\">\n" +
+        "                            <button type=\"button\" id=\"btn-theme-light\" class=\"theme-btn active\" onclick=\"setThemeMode('light', true)\"><i class=\"fas fa-sun\" style=\"color: #f59e0b;\"></i> White Mode</button>\n" +
+        "                            <button type=\"button\" id=\"btn-theme-dark\" class=\"theme-btn\" onclick=\"setThemeMode('dark', true)\"><i class=\"fas fa-moon\" style=\"color: #60a5fa;\"></i> Dark Mode</button>\n" +
+        "                        </div>\n" +
+        "                    </div>\n" +
+        "                </div>\n" +
+        "            </div>\n" +
+        "        </section>\n" +
+        "    </main>\n";
+
+    private static final String FRONTEND_SCRIPT =
+        "    <script>\n" +
+        "        const PRICE = 20;\n" +
+        "        const PESO = '\\u20B1';\n" +
+        "        let lifetime = { sales: 0, refills: 0 };\n" +
+        "        let activeCustomers = [];\n" +
+        "        let history = [];\n" +
+        "        let customerOrders = [];\n" +
+        "        let currentCustOrderTab = 'place';\n" +
+        "        let currentRole = null;\n" +
+        "        let currentCustomerAccount = null;\n" +
+        "        let custOrderFulfillment = 'Delivery';\n" +
+        "        let lastRev = 0;\n" +
+        "\n" +
+        "        let syncChannel = null;\n" +
+        "        try { syncChannel = new BroadcastChannel('jk_station_java_sync'); } catch (e) {}\n" +
+        "        if (syncChannel) { syncChannel.onmessage = () => syncFromServer(true); }\n" +
+        "\n" +
+        "        async function api(url, method, payload) {\n" +
+        "            const opts = { method: method || 'GET', headers: {} };\n" +
+        "            if (payload !== undefined) {\n" +
+        "                opts.headers['Content-Type'] = 'application/json';\n" +
+        "                opts.body = JSON.stringify(payload);\n" +
+        "            }\n" +
+        "            const res = await fetch(url, opts);\n" +
+        "            const data = await res.json();\n" +
+        "            if (!res.ok || data.ok === false) {\n" +
+        "                throw new Error(data.error || 'Request failed');\n" +
+        "            }\n" +
+        "            return data;\n" +
+        "        }\n" +
+        "\n" +
+        "        async function syncFromServer(force) {\n" +
+        "            try {\n" +
+        "                if (!force) {\n" +
+        "                    const revRes = await fetch('/api/rev', { cache: 'no-store' });\n" +
+        "                    const revData = await revRes.json();\n" +
+        "                    if (revData.rev === lastRev) return;\n" +
+        "                }\n" +
+        "                const userParam = currentCustomerAccount ? ('?username=' + encodeURIComponent(currentCustomerAccount.username)) : '';\n" +
+        "                const state = await api('/api/state' + userParam, 'GET');\n" +
+        "                lastRev = state.rev || 0;\n" +
+        "                lifetime = state.lifetime || { sales: 0, refills: 0 };\n" +
+        "                activeCustomers = state.activeCustomers || [];\n" +
+        "                history = state.history || [];\n" +
+        "                customerOrders = state.customerOrders || [];\n" +
+        "                if (state.account && currentRole === 'customer') {\n" +
+        "                    currentCustomerAccount = state.account;\n" +
+        "                }\n" +
+        "                if (currentRole === 'admin') renderAdminUI();\n" +
+        "                else if (currentRole === 'customer') renderCustomerUI();\n" +
+        "            } catch (e) {}\n" +
+        "        }\n" +
+        "\n" +
+        "        function broadcastSync() {\n" +
+        "            if (syncChannel) { try { syncChannel.postMessage({ t: Date.now() }); } catch (e) {} }\n" +
+        "        }\n" +
+        "\n" +
+        "        window.addEventListener('focus', () => syncFromServer(false));\n" +
+        "        document.addEventListener('visibilitychange', () => { if (!document.hidden) syncFromServer(false); });\n" +
+        "        setInterval(() => { if (currentRole) syncFromServer(false); }, 1500);\n" +
+        "\n" +
+        "        window.onload = () => {\n" +
+        "            const todayStr = new Date().toLocaleDateString();\n" +
+        "            document.getElementById('live-date').innerText = todayStr;\n" +
+        "            document.getElementById('cust-dash-date').innerText = todayStr;\n" +
+        "            applyCustOrderTabUI();\n" +
+        "            syncFromServer(true);\n" +
+        "        };\n" +
+        "\n" +
+        "        function toggleAuthView(mode) {\n" +
+        "            document.getElementById('unified-login-form').classList.toggle('hidden', mode !== 'login');\n" +
+        "            document.getElementById('customer-register-form').classList.toggle('hidden', mode !== 'register');\n" +
+        "        }\n" +
+        "\n" +
+        "        async function handleUnifiedLogin(e) {\n" +
+        "            e.preventDefault();\n" +
+        "            try {\n" +
+        "                const res = await api('/api/login', 'POST', {\n" +
+        "                    identifier: document.getElementById('login-user').value.trim(),\n" +
+        "                    password: document.getElementById('login-pass').value\n" +
+        "                });\n" +
+        "                if (res.role === 'admin') await enterAdminPortal();\n" +
+        "                else if (res.role === 'customer') await enterCustomerPortal(res.account);\n" +
+        "            } catch (err) { alert(err.message); }\n" +
+        "        }\n" +
+        "\n" +
+        "        async function handleCustomerRegister(e) {\n" +
+        "            e.preventDefault();\n" +
+        "            try {\n" +
+        "                const res = await api('/api/register', 'POST', {\n" +
+        "                    fullName: document.getElementById('reg-cust-name').value.trim(),\n" +
+        "                    username: document.getElementById('reg-cust-user').value.trim(),\n" +
+        "                    gmail: document.getElementById('reg-cust-gmail').value.trim(),\n" +
+        "                    phone: document.getElementById('reg-cust-phone').value.trim(),\n" +
+        "                    address: document.getElementById('reg-cust-address').value.trim(),\n" +
+        "                    password: document.getElementById('reg-cust-pass').value\n" +
+        "                });\n" +
+        "                document.getElementById('customer-register-form').reset();\n" +
+        "                broadcastSync();\n" +
+        "                alert('Account created successfully!');\n" +
+        "                await enterCustomerPortal(res.account);\n" +
+        "            } catch (err) { alert(err.message); }\n" +
+        "        }\n" +
+        "\n" +
+        "        async function enterAdminPortal() {\n" +
+        "            currentRole = 'admin';\n" +
+        "            currentCustomerAccount = null;\n" +
+        "            document.body.classList.remove('dark-mode');\n" +
+        "            document.getElementById('login-screen').classList.add('hidden');\n" +
+        "            document.getElementById('sidebar').classList.remove('hidden');\n" +
+        "            document.getElementById('main-content').classList.remove('hidden');\n" +
+        "            document.getElementById('admin-nav-links').classList.remove('hidden');\n" +
+        "            document.getElementById('admin-footer-links').classList.remove('hidden');\n" +
+        "            document.getElementById('customer-nav-links').classList.add('hidden');\n" +
+        "            document.getElementById('customer-footer-links').classList.add('hidden');\n" +
+        "            document.getElementById('sidebar-role-label').innerText = 'Water Refilling Station';\n" +
+        "            await syncFromServer(true);\n" +
+        "            showSection('dashboard', document.getElementById('admin-nav-dashboard'));\n" +
+        "        }\n" +
+        "\n" +
+        "        async function enterCustomerPortal(acc) {\n" +
+        "            currentRole = 'customer';\n" +
+        "            currentCustomerAccount = acc;\n" +
+        "            document.getElementById('login-screen').classList.add('hidden');\n" +
+        "            document.getElementById('sidebar').classList.remove('hidden');\n" +
+        "            document.getElementById('main-content').classList.remove('hidden');\n" +
+        "            document.getElementById('admin-nav-links').classList.add('hidden');\n" +
+        "            document.getElementById('admin-footer-links').classList.add('hidden');\n" +
+        "            document.getElementById('customer-nav-links').classList.remove('hidden');\n" +
+        "            document.getElementById('customer-footer-links').classList.remove('hidden');\n" +
+        "            document.getElementById('sidebar-role-label').innerText = 'Customer: ' + acc.fullName;\n" +
+        "            document.getElementById('cust-order-phone').value = acc.phone || '';\n" +
+        "            document.getElementById('cust-order-address').value = acc.address || '';\n" +
+        "            populateCustomerProfileInputs();\n" +
+        "            currentCustOrderTab = 'place';\n" +
+        "            applyCustOrderTabUI();\n" +
+        "            setThemeMode(acc.theme || 'light', false);\n" +
+        "            await syncFromServer(true);\n" +
+        "            showSection('cust-dashboard', document.getElementById('cust-nav-dashboard'));\n" +
+        "        }\n" +
+        "\n" +
+        "        function populateCustomerProfileInputs() {\n" +
+        "            if (!currentCustomerAccount) return;\n" +
+        "            document.getElementById('prof-fullname').value = currentCustomerAccount.fullName || '';\n" +
+        "            document.getElementById('prof-username').value = currentCustomerAccount.username || '';\n" +
+        "            document.getElementById('prof-gmail').value = currentCustomerAccount.gmail || '';\n" +
+        "            document.getElementById('prof-phone').value = currentCustomerAccount.phone || '';\n" +
+        "            document.getElementById('prof-address').value = currentCustomerAccount.address || '';\n" +
+        "        }\n" +
+        "\n" +
+        "        function logoutSystem() {\n" +
+        "            currentRole = null;\n" +
+        "            currentCustomerAccount = null;\n" +
+        "            document.body.classList.remove('dark-mode');\n" +
+        "            closeMobileSidebar();\n" +
+        "            document.getElementById('unified-login-form').reset();\n" +
+        "            document.getElementById('customer-register-form').reset();\n" +
+        "            toggleAuthView('login');\n" +
+        "            document.getElementById('sidebar').classList.add('hidden');\n" +
+        "            document.getElementById('main-content').classList.add('hidden');\n" +
+        "            document.getElementById('login-screen').classList.remove('hidden');\n" +
+        "        }\n" +
+        "\n" +
+        "        function toggleMobileSidebar() {\n" +
+        "            document.getElementById('sidebar').classList.toggle('open');\n" +
+        "            document.getElementById('sidebar-backdrop').classList.toggle('open');\n" +
+        "        }\n" +
+        "        function closeMobileSidebar() {\n" +
+        "            document.getElementById('sidebar').classList.remove('open');\n" +
+        "            document.getElementById('sidebar-backdrop').classList.remove('open');\n" +
+        "        }\n" +
+        "\n" +
+        "        function showSection(id, el) {\n" +
+        "            document.querySelectorAll('section').forEach(s => s.classList.add('hidden'));\n" +
+        "            document.getElementById(id + '-section').classList.remove('hidden');\n" +
+        "            document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));\n" +
+        "            if (el) el.classList.add('active');\n" +
+        "            document.getElementById('cust-order-submenu').classList.add('hidden');\n" +
+        "            document.getElementById('cust-nav-order-toggle').classList.remove('expanded');\n" +
+        "            if (id === 'cust-profile') populateCustomerProfileInputs();\n" +
+        "            closeMobileSidebar();\n" +
+        "        }\n" +
+        "\n" +
+        "        function toggleCustOrderMenu(el) {\n" +
+        "            const submenu = document.getElementById('cust-order-submenu');\n" +
+        "            const orderSection = document.getElementById('cust-order-section');\n" +
+        "            if (!orderSection.classList.contains('hidden')) {\n" +
+        "                submenu.classList.toggle('hidden');\n" +
+        "                el.classList.toggle('expanded');\n" +
+        "            } else {\n" +
+        "                document.querySelectorAll('section').forEach(s => s.classList.add('hidden'));\n" +
+        "                orderSection.classList.remove('hidden');\n" +
+        "                document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));\n" +
+        "                el.classList.add('active');\n" +
+        "                submenu.classList.remove('hidden');\n" +
+        "                el.classList.add('expanded');\n" +
+        "                applyCustOrderTabUI();\n" +
+        "            }\n" +
+        "        }\n" +
+        "\n" +
+        "        function selectCustOrderTab(tab) {\n" +
+        "            currentCustOrderTab = tab;\n" +
+        "            const orderSection = document.getElementById('cust-order-section');\n" +
+        "            if (orderSection.classList.contains('hidden')) {\n" +
+        "                document.querySelectorAll('section').forEach(s => s.classList.add('hidden'));\n" +
+        "                orderSection.classList.remove('hidden');\n" +
+        "                document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));\n" +
+        "                document.getElementById('cust-nav-order-toggle').classList.add('active', 'expanded');\n" +
+        "                document.getElementById('cust-order-submenu').classList.remove('hidden');\n" +
+        "            }\n" +
+        "            applyCustOrderTabUI();\n" +
+        "            closeMobileSidebar();\n" +
+        "        }\n" +
+        "\n" +
+        "        function applyCustOrderTabUI() {\n" +
+        "            document.getElementById('cust-order-view-place').classList.toggle('hidden', currentCustOrderTab !== 'place');\n" +
+        "            document.getElementById('cust-order-view-requests').classList.toggle('hidden', currentCustOrderTab !== 'requests');\n" +
+        "            document.getElementById('subnav-cust-place').classList.toggle('active', currentCustOrderTab === 'place');\n" +
+        "            document.getElementById('subnav-cust-requests').classList.toggle('active', currentCustOrderTab === 'requests');\n" +
+        "            const filterSelect = document.getElementById('cust-order-filter-select');\n" +
+        "            if (filterSelect) filterSelect.value = currentCustOrderTab;\n" +
+        "        }\n" +
+        "\n" +
+        "        function clearCustSearch() { document.getElementById('cust-search').value = ''; renderAdminUI(); }\n" +
+        "        function clearAdminOrderSearch() { document.getElementById('admin-order-search').value = ''; renderAdminUI(); }\n" +
+        "        function clearCustHistSearch() { document.getElementById('cust-hist-search').value = ''; renderCustomerUI(); }\n" +
+        "\n" +
+        "        function calcPOS() {\n" +
+        "            const r = document.getElementById('check-round').checked;\n" +
+        "            const s = document.getElementById('check-slim').checked;\n" +
+        "            const qR = parseInt(document.getElementById('qty-round').value) || 0;\n" +
+        "            const qS = parseInt(document.getElementById('qty-slim').value) || 0;\n" +
+        "            const cash = parseFloat(document.getElementById('pos-cash').value) || 0;\n" +
+        "            const total = (r ? qR * PRICE : 0) + (s ? qS * PRICE : 0);\n" +
+        "            document.getElementById('sum-total').innerText = PESO + ' ' + total.toFixed(2);\n" +
+        "            document.getElementById('sum-grand').innerText = PESO + ' ' + total.toFixed(2);\n" +
+        "            document.getElementById('sum-change').innerText = PESO + ' ' + (cash >= total ? cash - total : 0).toFixed(2);\n" +
+        "        }\n" +
+        "\n" +
+        "        async function processSale() {\n" +
+        "            const name = document.getElementById('pos-name').value.trim();\n" +
+        "            const r = document.getElementById('check-round').checked;\n" +
+        "            const s = document.getElementById('check-slim').checked;\n" +
+        "            const qR = parseInt(document.getElementById('qty-round').value) || 0;\n" +
+        "            const qS = parseInt(document.getElementById('qty-slim').value) || 0;\n" +
+        "            const cash = parseFloat(document.getElementById('pos-cash').value) || 0;\n" +
+        "            try {\n" +
+        "                await api('/api/pos/sale', 'POST', { name, roundUnits: r ? qR : 0, slimUnits: s ? qS : 0, cash });\n" +
+        "                alert('Success!');\n" +
+        "                resetPOS();\n" +
+        "                broadcastSync();\n" +
+        "                await syncFromServer(true);\n" +
+        "                showSection('dashboard', document.getElementById('admin-nav-dashboard'));\n" +
+        "            } catch (err) { alert(err.message); }\n" +
+        "        }\n" +
+        "\n" +
+        "        function resetPOS() {\n" +
+        "            document.getElementById('pos-name').value = '';\n" +
+        "            document.getElementById('pos-cash').value = '';\n" +
+        "            document.querySelectorAll('#pos-section input[type=\"checkbox\"]').forEach(c => c.checked = false);\n" +
+        "            document.getElementById('qty-round').value = 0;\n" +
+        "            document.getElementById('qty-slim').value = 0;\n" +
+        "            calcPOS();\n" +
+        "        }\n" +
+        "\n" +
+        "        async function updateOnlineOrderStatus(orderId, newStatus) {\n" +
+        "            const order = customerOrders.find(o => o.id === orderId);\n" +
+        "            if (!order) return;\n" +
+        "            if (newStatus === 'Cancelled' && !confirm('Cancel online order for ' + order.customerName + '?')) return;\n" +
+        "            try {\n" +
+        "                await api('/api/orders/status', 'POST', { orderId, status: newStatus, role: 'admin' });\n" +
+        "                broadcastSync();\n" +
+        "                await syncFromServer(true);\n" +
+        "                if (newStatus === 'Completed') alert('Order for ' + order.customerName + ' completed and added to sales/records!');\n" +
+        "            } catch (err) { alert(err.message); }\n" +
+        "        }\n" +
+        "\n" +
+        "        async function deleteActive(name) {\n" +
+        "            if (!confirm('Permanently remove ' + name + '? This will subtract their data from the Dashboard.')) return;\n" +
+        "            try {\n" +
+        "                await api('/api/customers/delete', 'POST', { name });\n" +
+        "                broadcastSync();\n" +
+        "                await syncFromServer(true);\n" +
+        "            } catch (err) { alert(err.message); }\n" +
+        "        }\n" +
+        "\n" +
+        "        function renderAdminUI() {\n" +
+        "            const pendingOrdersList = customerOrders.filter(o => o.status === 'Pending' || o.status === 'Out for Delivery');\n" +
+        "            const pendingCount = pendingOrdersList.length;\n" +
+        "            document.getElementById('dash-sales').innerText = PESO + ' ' + Number(lifetime.sales || 0).toFixed(2);\n" +
+        "            document.getElementById('dash-refills').innerText = lifetime.refills || 0;\n" +
+        "            document.getElementById('dash-customers').innerText = activeCustomers.length;\n" +
+        "            document.getElementById('dash-pending-orders').innerText = pendingCount;\n" +
+        "            const getOrderBadgeClass = (st) => {\n" +
+        "                if (st === 'Pending') return 'badge-pending';\n" +
+        "                if (st === 'Out for Delivery') return 'badge-delivery';\n" +
+        "                if (st === 'Completed') return 'badge-paid';\n" +
+        "                return 'badge-cancelled';\n" +
+        "            };\n" +
+        "            const renderAdminOrderRows = (list) => list.map(o => {\n" +
+        "                const unitParts = [];\n" +
+        "                if (o.roundQty > 0) unitParts.push(o.roundQty + ' Round');\n" +
+        "                if (o.slimQty > 0) unitParts.push(o.slimQty + ' Slim');\n" +
+        "                const contactInfo = [o.phone, o.address].filter(Boolean).join(' • ');\n" +
+        "                const noteLine = o.note ? '<br><small style=\"color:var(--secondary);\">Note: ' + o.note + '</small>' : '';\n" +
+        "                let actionBtns = '<span style=\"color:var(--secondary); font-size:0.8rem;\">No action</span>';\n" +
+        "                if (o.status === 'Pending') {\n" +
+        "                    actionBtns = '<div style=\"display:flex; gap:6px; justify-content:flex-end; flex-wrap:wrap;\">' +\n" +
+        "                        (o.fulfillment === 'Delivery' ? '<button type=\"button\" class=\"btn-info\" onclick=\"updateOnlineOrderStatus(\\'' + o.id + '\\', \\'Out for Delivery\\')\">Deliver</button>' : '') +\n" +
+        "                        '<button type=\"button\" class=\"btn-success\" onclick=\"updateOnlineOrderStatus(\\'' + o.id + '\\', \\'Completed\\')\">Complete</button>' +\n" +
+        "                        '<button type=\"button\" class=\"btn-delete\" onclick=\"updateOnlineOrderStatus(\\'' + o.id + '\\', \\'Cancelled\\')\">Cancel</button></div>';\n" +
+        "                } else if (o.status === 'Out for Delivery') {\n" +
+        "                    actionBtns = '<div style=\"display:flex; gap:6px; justify-content:flex-end; flex-wrap:wrap;\">' +\n" +
+        "                        '<button type=\"button\" class=\"btn-success\" onclick=\"updateOnlineOrderStatus(\\'' + o.id + '\\', \\'Completed\\')\">Complete</button>' +\n" +
+        "                        '<button type=\"button\" class=\"btn-delete\" onclick=\"updateOnlineOrderStatus(\\'' + o.id + '\\', \\'Cancelled\\')\">Cancel</button></div>';\n" +
+        "                }\n" +
+        "                return '<tr><td><b>' + o.customerName + '</b><br><small style=\"color:var(--secondary);\">' + (contactInfo || 'No contact details') + '</small></td>' +\n" +
+        "                    '<td><span class=\"time-text\"><i class=\"far fa-clock\" style=\"margin-right:5px; color:var(--secondary);\"></i>' + o.dateTime + '</span></td>' +\n" +
+        "                    '<td><b>' + unitParts.join(', ') + '</b> (' + o.items + ' units)<br><small style=\"color:var(--secondary);\">' + o.fulfillment + ' • Cash</small>' + noteLine + '</td>' +\n" +
+        "                    '<td style=\"font-weight:700;\">' + PESO + ' ' + Number(o.total).toFixed(2) + '</td>' +\n" +
+        "                    '<td><span class=\"badge ' + getOrderBadgeClass(o.status) + '\">' + o.status + '</span></td>' +\n" +
+        "                    '<td style=\"text-align:right;\">' + actionBtns + '</td></tr>';\n" +
+        "            }).join('');\n" +
+        "            document.getElementById('dash-pending-orders-wrap').classList.toggle('hidden', pendingCount === 0);\n" +
+        "            document.getElementById('dash-pending-orders-body').innerHTML = renderAdminOrderRows(pendingOrdersList);\n" +
+        "            const liveOnlineFeed = customerOrders.filter(o => o.status !== 'Completed').map(o => ({\n" +
+        "                name: o.customerName, items: o.items, total: o.total, status: o.status,\n" +
+        "                note: 'Online Order (' + o.fulfillment + ' • Cash)', date: o.date, time: o.time, dateTime: o.dateTime\n" +
+        "            }));\n" +
+        "            const combinedRecentFeed = [...liveOnlineFeed, ...history].slice(0, 10);\n" +
+        "            document.getElementById('dash-history-body').innerHTML = combinedRecentFeed.map(h => {\n" +
+        "                let badgeClass = 'badge-paid';\n" +
+        "                if (h.status === 'Pending') badgeClass = 'badge-pending';\n" +
+        "                if (h.status === 'Out for Delivery') badgeClass = 'badge-delivery';\n" +
+        "                if (h.status === 'Cancelled') badgeClass = 'badge-cancelled';\n" +
+        "                const dt = h.dateTime || 'N/A';\n" +
+        "                const noteText = h.note ? '<br><small style=\"color:var(--secondary);\">' + h.note + '</small>' : '';\n" +
+        "                return '<tr><td><b>' + h.name + '</b>' + noteText + '</td><td><span class=\"time-text\"><i class=\"far fa-clock\" style=\"margin-right:5px; color:var(--secondary);\"></i>' + dt + '</span></td><td>' + h.items + ' units</td><td>' + PESO + ' ' + Number(h.total).toFixed(2) + '</td><td><span class=\"badge ' + badgeClass + '\">' + h.status + '</span></td></tr>';\n" +
+        "            }).join('') || '<tr><td colspan=\"5\" style=\"text-align:center;\">No history.</td></tr>';\n" +
+        "            document.getElementById('badge-pending-orders').innerText = pendingCount;\n" +
+        "            const adminOrderFilter = document.getElementById('admin-order-filter').value;\n" +
+        "            const adminOrderQuery = document.getElementById('admin-order-search').value.trim().toLowerCase();\n" +
+        "            document.getElementById('admin-order-search-clear').classList.toggle('hidden', adminOrderQuery.length === 0);\n" +
+        "            const filteredOrders = customerOrders.filter(o => (adminOrderFilter === 'all' || o.status === adminOrderFilter) && (!adminOrderQuery || o.customerName.toLowerCase().startsWith(adminOrderQuery)));\n" +
+        "            document.getElementById('admin-orders-body').innerHTML = renderAdminOrderRows(filteredOrders) || '<tr><td colspan=\"6\" style=\"text-align:center;\">' + ((adminOrderQuery || adminOrderFilter !== 'all') ? 'No matching orders found.' : 'No online orders yet.') + '</td></tr>';\n" +
+        "            const custQuery = document.getElementById('cust-search').value.trim().toLowerCase();\n" +
+        "            document.getElementById('cust-search-clear').classList.toggle('hidden', custQuery.length === 0);\n" +
+        "            const filteredCustomers = activeCustomers.filter(c => !custQuery || c.name.toLowerCase().startsWith(custQuery));\n" +
+        "            document.getElementById('cust-table-body').innerHTML = filteredCustomers.map(c => {\n" +
+        "                const dt = c.dateTime || 'N/A';\n" +
+        "                const safeName = c.name.replace(/'/g, \"\\\\'\");\n" +
+        "                return '<tr><td><b>' + c.name + '</b></td><td><span class=\"time-text\"><i class=\"far fa-clock\" style=\"margin-right:5px; color:var(--secondary);\"></i>' + dt + '</span></td><td>' + c.roundCount + '</td><td>' + c.slimCount + '</td><td style=\"font-weight:600;\">' + PESO + ' ' + Number(c.totalAmountSpent).toFixed(2) + '</td><td>' + PESO + ' ' + Number(c.totalCashTendered).toFixed(2) + '</td><td style=\"color:var(--success); font-weight:600;\">' + PESO + ' ' + Number(c.totalChangeReceived).toFixed(2) + '</td><td style=\"text-align:right;\"><button class=\"btn-delete\" onclick=\"deleteActive(\\'' + safeName + '\\')\"><i class=\"fas fa-trash\"></i> Delete</button></td></tr>';\n" +
+        "            }).join('') || '<tr><td colspan=\"8\" style=\"text-align:center;\">' + (custQuery ? 'No matching customers found.' : 'No customers found.') + '</td></tr>';\n" +
+        "        }\n" +
+        "\n" +
+        "        function getMatchedCustomerRecord(acc) {\n" +
+        "            if (!acc) return null;\n" +
+        "            const full = (acc.fullName || '').trim().toLowerCase();\n" +
+        "            const user = (acc.username || '').trim().toLowerCase();\n" +
+        "            return activeCustomers.find(c => { const cn = c.name.trim().toLowerCase(); return cn === full || cn === user; }) || null;\n" +
+        "        }\n" +
+        "        function getMatchedCustomerOrders(acc) {\n" +
+        "            if (!acc) return [];\n" +
+        "            const full = (acc.fullName || '').trim().toLowerCase();\n" +
+        "            const user = (acc.username || '').trim().toLowerCase();\n" +
+        "            return customerOrders.filter(o => {\n" +
+        "                const on = (o.customerName || '').trim().toLowerCase();\n" +
+        "                const ou = (o.customerUsername || '').trim().toLowerCase();\n" +
+        "                return on === full || on === user || ou === user;\n" +
+        "            });\n" +
+        "        }\n" +
+        "        function getMatchedCustomerHistory(acc) {\n" +
+        "            if (!acc) return [];\n" +
+        "            const full = (acc.fullName || '').trim().toLowerCase();\n" +
+        "            const user = (acc.username || '').trim().toLowerCase();\n" +
+        "            const stationHist = history.filter(h => { const hn = (h.name || '').trim().toLowerCase(); return hn === full || hn === user; });\n" +
+        "            const onlineHist = getMatchedCustomerOrders(acc).filter(o => o.status !== 'Completed').map(o => ({\n" +
+        "                name: o.customerName, items: o.items, roundQty: o.roundQty, slimQty: o.slimQty, total: o.total,\n" +
+        "                status: o.status, note: 'Online Order (' + o.fulfillment + ' • Cash)', date: o.date, time: o.time, dateTime: o.dateTime\n" +
+        "            }));\n" +
+        "            return [...onlineHist, ...stationHist];\n" +
+        "        }\n" +
+        "        function stepCustomerQty(type, delta) {\n" +
+        "            const qtyEl = document.getElementById('cust-qty-' + type);\n" +
+        "            const checkEl = document.getElementById('cust-check-' + type);\n" +
+        "            let val = (parseInt(qtyEl.value) || 0) + delta;\n" +
+        "            if (val < 0) val = 0;\n" +
+        "            qtyEl.value = val;\n" +
+        "            checkEl.checked = val > 0;\n" +
+        "            calcCustomerOrder();\n" +
+        "        }\n" +
+        "        function syncCustomerCheckbox(type) {\n" +
+        "            const val = parseInt(document.getElementById('cust-qty-' + type).value) || 0;\n" +
+        "            document.getElementById('cust-check-' + type).checked = val > 0;\n" +
+        "            calcCustomerOrder();\n" +
+        "        }\n" +
+        "        function setOrderFulfillment(mode) {\n" +
+        "            custOrderFulfillment = mode;\n" +
+        "            document.getElementById('pill-fulfill-delivery').classList.toggle('active', mode === 'Delivery');\n" +
+        "            document.getElementById('pill-fulfill-pickup').classList.toggle('active', mode === 'Pick-up');\n" +
+        "            document.getElementById('cust-delivery-fields').classList.toggle('hidden', mode !== 'Delivery');\n" +
+        "            calcCustomerOrder();\n" +
+        "        }\n" +
+        "        function calcCustomerOrder() {\n" +
+        "            const rChecked = document.getElementById('cust-check-round').checked;\n" +
+        "            const sChecked = document.getElementById('cust-check-slim').checked;\n" +
+        "            const qR = rChecked ? (parseInt(document.getElementById('cust-qty-round').value) || 0) : 0;\n" +
+        "            const qS = sChecked ? (parseInt(document.getElementById('cust-qty-slim').value) || 0) : 0;\n" +
+        "            document.getElementById('cust-sum-round-qty').innerText = qR;\n" +
+        "            document.getElementById('cust-sum-round-amt').innerText = PESO + ' ' + (qR * PRICE).toFixed(2);\n" +
+        "            document.getElementById('cust-sum-slim-qty').innerText = qS;\n" +
+        "            document.getElementById('cust-sum-slim-amt').innerText = PESO + ' ' + (qS * PRICE).toFixed(2);\n" +
+        "            document.getElementById('cust-sum-fulfill').innerText = custOrderFulfillment;\n" +
+        "            document.getElementById('cust-sum-grand').innerText = PESO + ' ' + ((qR + qS) * PRICE).toFixed(2);\n" +
+        "        }\n" +
+        "        async function submitCustomerOrder() {\n" +
+        "            if (!currentCustomerAccount) return;\n" +
+        "            const rChecked = document.getElementById('cust-check-round').checked;\n" +
+        "            const sChecked = document.getElementById('cust-check-slim').checked;\n" +
+        "            const qR = rChecked ? (parseInt(document.getElementById('cust-qty-round').value) || 0) : 0;\n" +
+        "            const qS = sChecked ? (parseInt(document.getElementById('cust-qty-slim').value) || 0) : 0;\n" +
+        "            try {\n" +
+        "                await api('/api/orders/place', 'POST', {\n" +
+        "                    username: currentCustomerAccount.username,\n" +
+        "                    roundQty: qR, slimQty: qS, fulfillment: custOrderFulfillment,\n" +
+        "                    phone: document.getElementById('cust-order-phone').value.trim(),\n" +
+        "                    address: document.getElementById('cust-order-address').value.trim(),\n" +
+        "                    note: document.getElementById('cust-order-note').value.trim()\n" +
+        "                });\n" +
+        "                document.getElementById('cust-check-round').checked = false;\n" +
+        "                document.getElementById('cust-check-slim').checked = false;\n" +
+        "                document.getElementById('cust-qty-round').value = 0;\n" +
+        "                document.getElementById('cust-qty-slim').value = 0;\n" +
+        "                document.getElementById('cust-order-note').value = '';\n" +
+        "                calcCustomerOrder();\n" +
+        "                broadcastSync();\n" +
+        "                await syncFromServer(true);\n" +
+        "                alert('Order placed successfully!');\n" +
+        "                selectCustOrderTab('requests');\n" +
+        "            } catch (err) { alert(err.message); }\n" +
+        "        }\n" +
+        "        async function cancelCustomerOrder(orderId) {\n" +
+        "            if (!confirm('Are you sure you want to cancel this pending order?')) return;\n" +
+        "            try {\n" +
+        "                await api('/api/orders/status', 'POST', { orderId, status: 'Cancelled', role: 'customer', username: currentCustomerAccount.username });\n" +
+        "                broadcastSync();\n" +
+        "                await syncFromServer(true);\n" +
+        "            } catch (err) { alert(err.message); }\n" +
+        "        }\n" +
+        "        function reorderFromHistory(roundQty, slimQty) {\n" +
+        "            const r = Number(roundQty) || 0;\n" +
+        "            const s = Number(slimQty) || 0;\n" +
+        "            const useRound = (r === 0 && s === 0) ? 1 : r;\n" +
+        "            document.getElementById('cust-qty-round').value = useRound;\n" +
+        "            document.getElementById('cust-check-round').checked = useRound > 0;\n" +
+        "            document.getElementById('cust-qty-slim').value = s;\n" +
+        "            document.getElementById('cust-check-slim').checked = s > 0;\n" +
+        "            calcCustomerOrder();\n" +
+        "            selectCustOrderTab('place');\n" +
+        "        }\n" +
+        "        function formatHistoryUnits(h) {\n" +
+        "            if (h.roundQty > 0 || h.slimQty > 0) {\n" +
+        "                const parts = [];\n" +
+        "                if (h.roundQty > 0) parts.push(h.roundQty + ' Round');\n" +
+        "                if (h.slimQty > 0) parts.push(h.slimQty + ' Slim');\n" +
+        "                return h.items + ' units <small style=\"color:var(--secondary);\">(' + parts.join(', ') + ')</small>';\n" +
+        "            }\n" +
+        "            return h.items + ' units';\n" +
+        "        }\n" +
+        "        function renderCustomerUI() {\n" +
+        "            if (!currentCustomerAccount) return;\n" +
+        "            const acc = currentCustomerAccount;\n" +
+        "            const record = getMatchedCustomerRecord(acc);\n" +
+        "            const myOrders = getMatchedCustomerOrders(acc);\n" +
+        "            const myHistory = getMatchedCustomerHistory(acc);\n" +
+        "            document.getElementById('cust-welcome-name').innerText = acc.fullName;\n" +
+        "            document.getElementById('cust-dash-round').innerText = record ? record.roundCount : 0;\n" +
+        "            document.getElementById('cust-dash-slim').innerText = record ? record.slimCount : 0;\n" +
+        "            document.getElementById('cust-dash-cash').innerText = PESO + ' ' + Number(record ? record.totalAmountSpent : 0).toFixed(2);\n" +
+        "            const getBadgeClass = (st) => {\n" +
+        "                if (st === 'Paid' || st === 'Completed') return 'badge-paid';\n" +
+        "                if (st === 'Pending') return 'badge-pending';\n" +
+        "                if (st === 'Out for Delivery') return 'badge-delivery';\n" +
+        "                if (st === 'Cancelled') return 'badge-cancelled';\n" +
+        "                return 'badge-paid';\n" +
+        "            };\n" +
+        "            const activeReqList = myOrders.filter(o => o.status === 'Pending' || o.status === 'Out for Delivery');\n" +
+        "            document.getElementById('badge-count-cust-requests').innerText = activeReqList.length;\n" +
+        "            document.getElementById('cust-active-orders-wrap').classList.toggle('hidden', activeReqList.length === 0);\n" +
+        "            const renderOrderRequestRows = (list) => list.map(o => {\n" +
+        "                const actionHtml = o.status === 'Pending' ? '<button type=\"button\" class=\"btn-delete\" onclick=\"cancelCustomerOrder(\\'' + o.id + '\\')\">Cancel</button>' : '<span style=\"color:var(--secondary); font-size:0.8rem;\">&mdash;</span>';\n" +
+        "                return '<tr><td><span class=\"time-text\"><i class=\"far fa-clock\" style=\"margin-right:5px; color:var(--secondary);\"></i>' + o.dateTime + '</span></td>' +\n" +
+        "                    '<td><b>' + o.fulfillment + '</b> (Cash)<br><small style=\"color:var(--secondary);\">' + o.address + '</small></td>' +\n" +
+        "                    '<td>' + formatHistoryUnits(o) + '</td><td style=\"font-weight:600;\">' + PESO + ' ' + Number(o.total).toFixed(2) + '</td>' +\n" +
+        "                    '<td><span class=\"badge ' + getBadgeClass(o.status) + '\">' + o.status + '</span></td><td style=\"text-align:right;\">' + actionHtml + '</td></tr>';\n" +
+        "            }).join('');\n" +
+        "            document.getElementById('cust-active-orders-body').innerHTML = renderOrderRequestRows(activeReqList);\n" +
+        "            document.getElementById('cust-order-requests-body').innerHTML = renderOrderRequestRows(myOrders) || '<tr><td colspan=\"6\" style=\"text-align:center;\">No online order requests placed yet.</td></tr>';\n" +
+        "            document.getElementById('cust-dash-recent-body').innerHTML = myHistory.slice(0, 5).map(h => {\n" +
+        "                const dt = h.dateTime || 'N/A';\n" +
+        "                const title = h.note || 'Refill Order';\n" +
+        "                return '<tr><td><span class=\"time-text\"><i class=\"far fa-clock\" style=\"margin-right:5px; color:var(--secondary);\"></i>' + dt + '</span></td><td><b>' + title + '</b></td><td>' + formatHistoryUnits(h) + '</td><td style=\"font-weight:600;\">' + PESO + ' ' + Number(h.total).toFixed(2) + '</td><td><span class=\"badge ' + getBadgeClass(h.status) + '\">' + h.status + '</span></td></tr>';\n" +
+        "            }).join('') || '<tr><td colspan=\"5\" style=\"text-align:center;\">No orders recorded yet.</td></tr>';\n" +
+        "            const statusFilter = document.getElementById('cust-hist-status').value;\n" +
+        "            const histQuery = document.getElementById('cust-hist-search').value.trim().toLowerCase();\n" +
+        "            document.getElementById('cust-hist-search-clear').classList.toggle('hidden', histQuery.length === 0);\n" +
+        "            const filteredHistory = myHistory.filter(h => (statusFilter === 'all' || h.status === statusFilter) && (!histQuery || ((h.dateTime || '') + ' ' + (h.date || '') + ' ' + (h.status || '') + ' ' + (h.note || '')).toLowerCase().includes(histQuery)));\n" +
+        "            const filteredSum = filteredHistory.reduce((sum, h) => sum + Number(h.total || 0), 0);\n" +
+        "            document.getElementById('cust-hist-count').innerText = filteredHistory.length;\n" +
+        "            document.getElementById('cust-hist-total').innerText = PESO + ' ' + filteredSum.toFixed(2);\n" +
+        "            document.getElementById('cust-history-body').innerHTML = filteredHistory.map(h => {\n" +
+        "                const dt = h.dateTime || 'N/A';\n" +
+        "                const title = h.note || 'Refill Order';\n" +
+        "                return '<tr><td><span class=\"time-text\"><i class=\"far fa-clock\" style=\"margin-right:5px; color:var(--secondary);\"></i>' + dt + '</span></td><td><b>' + title + '</b></td><td>' + formatHistoryUnits(h) + '</td><td style=\"font-weight:600;\">' + PESO + ' ' + Number(h.total).toFixed(2) + '</td><td><span class=\"badge ' + getBadgeClass(h.status) + '\">' + h.status + '</span></td><td style=\"text-align:right;\"><button type=\"button\" class=\"btn btn-outline\" style=\"padding: 5px 10px; font-size: 0.78rem;\" onclick=\"reorderFromHistory(' + (h.roundQty || 0) + ', ' + (h.slimQty || 0) + ')\"><i class=\"fas fa-rotate-right\"></i> Order Again</button></td></tr>';\n" +
+        "            }).join('') || '<tr><td colspan=\"6\" style=\"text-align:center;\">' + ((histQuery || statusFilter !== 'all') ? 'No matching orders found.' : 'No order history yet.') + '</td></tr>';\n" +
+        "            updateThemeButtons(acc.theme || 'light');\n" +
+        "            calcCustomerOrder();\n" +
+        "        }\n" +
+        "        async function saveCustomerProfile(e) {\n" +
+        "            e.preventDefault();\n" +
+        "            if (!currentCustomerAccount) return;\n" +
+        "            try {\n" +
+        "                const res = await api('/api/profile/update', 'POST', {\n" +
+        "                    currentUsername: currentCustomerAccount.username,\n" +
+        "                    fullName: document.getElementById('prof-fullname').value.trim(),\n" +
+        "                    username: document.getElementById('prof-username').value.trim(),\n" +
+        "                    gmail: document.getElementById('prof-gmail').value.trim(),\n" +
+        "                    phone: document.getElementById('prof-phone').value.trim(),\n" +
+        "                    address: document.getElementById('prof-address').value.trim()\n" +
+        "                });\n" +
+        "                currentCustomerAccount = res.account;\n" +
+        "                document.getElementById('sidebar-role-label').innerText = 'Customer: ' + currentCustomerAccount.fullName;\n" +
+        "                document.getElementById('cust-order-phone').value = currentCustomerAccount.phone;\n" +
+        "                document.getElementById('cust-order-address').value = currentCustomerAccount.address;\n" +
+        "                broadcastSync();\n" +
+        "                await syncFromServer(true);\n" +
+        "                alert('Profile information updated!');\n" +
+        "            } catch (err) { alert(err.message); }\n" +
+        "        }\n" +
+        "        async function changeCustomerPassword(e) {\n" +
+        "            e.preventDefault();\n" +
+        "            if (!currentCustomerAccount) return;\n" +
+        "            try {\n" +
+        "                await api('/api/profile/password', 'POST', {\n" +
+        "                    username: currentCustomerAccount.username,\n" +
+        "                    currentPassword: document.getElementById('prof-curr-pass').value,\n" +
+        "                    newPassword: document.getElementById('prof-new-pass').value,\n" +
+        "                    confirmPassword: document.getElementById('prof-conf-pass').value\n" +
+        "                });\n" +
+        "                document.getElementById('prof-curr-pass').value = '';\n" +
+        "                document.getElementById('prof-new-pass').value = '';\n" +
+        "                document.getElementById('prof-conf-pass').value = '';\n" +
+        "                alert('Password changed successfully!');\n" +
+        "            } catch (err) { alert(err.message); }\n" +
+        "        }\n" +
+        "        async function setThemeMode(mode, savePref) {\n" +
+        "            document.body.classList.toggle('dark-mode', mode === 'dark');\n" +
+        "            updateThemeButtons(mode);\n" +
+        "            if (savePref && currentCustomerAccount) {\n" +
+        "                currentCustomerAccount.theme = mode;\n" +
+        "                try { await api('/api/profile/theme', 'POST', { username: currentCustomerAccount.username, theme: mode }); broadcastSync(); } catch (e) {}\n" +
+        "            }\n" +
+        "        }\n" +
+        "        function updateThemeButtons(mode) {\n" +
+        "            document.getElementById('btn-theme-light').classList.toggle('active', mode !== 'dark');\n" +
+        "            document.getElementById('btn-theme-dark').classList.toggle('active', mode === 'dark');\n" +
+        "        }\n" +
+        "        function exportToExcel() {\n" +
+        "            if (activeCustomers.length === 0) return alert('No data.');\n" +
+        "            window.location.href = '/api/export/excel';\n" +
+        "        }\n" +
+        "        function exportToNotepad() {\n" +
+        "            if (activeCustomers.length === 0) return alert('No data.');\n" +
+        "            window.location.href = '/api/export/notepad';\n" +
+        "        }\n" +
+        "        function exportCustomerHistory() {\n" +
+        "            if (!currentCustomerAccount) return;\n" +
+        "            if (getMatchedCustomerHistory(currentCustomerAccount).length === 0) return alert('No order history to export.');\n" +
+        "            window.location.href = '/api/export/customer?username=' + encodeURIComponent(currentCustomerAccount.username);\n" +
+        "        }\n" +
+        "        function askJohnKen(question) {\n" +
+        "            document.getElementById('chat-user-input').value = question;\n" +
+        "            submitJohnKen(new Event('submit'));\n" +
+        "        }\n" +
+        "        function clearChat() {\n" +
+        "            document.getElementById('chat-stream').innerHTML = '<div class=\"chat-msg msg-bot\">Chat history cleared. How can I help you today?</div>';\n" +
+        "        }\n" +
+        "        async function submitJohnKen(e) {\n" +
+        "            if (e) e.preventDefault();\n" +
+        "            const input = document.getElementById('chat-user-input');\n" +
+        "            const q = input.value.trim();\n" +
+        "            if (!q) return;\n" +
+        "            addChatMessage('user', q.replace(/</g, '&lt;').replace(/>/g, '&gt;'));\n" +
+        "            input.value = '';\n" +
+        "            try {\n" +
+        "                const res = await api('/api/johnken', 'POST', { query: q });\n" +
+        "                addChatMessage('bot', res.html);\n" +
+        "            } catch (err) { addChatMessage('bot', 'Error contacting JohnKen AI server.'); }\n" +
+        "        }\n" +
+        "        function addChatMessage(role, html) {\n" +
+        "            const stream = document.getElementById('chat-stream');\n" +
+        "            const msg = document.createElement('div');\n" +
+        "            msg.className = 'chat-msg ' + (role === 'user' ? 'msg-user' : 'msg-bot');\n" +
+        "            msg.innerHTML = html;\n" +
+        "            stream.appendChild(msg);\n" +
+        "            stream.scrollTop = stream.scrollHeight;\n" +
+        "        }\n" +
+        "    </script>\n" +
+        "</body>\n" +
+        "</html>";
+}
