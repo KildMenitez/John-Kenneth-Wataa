@@ -3,8 +3,17 @@ import express from 'express';
 import type { Response, NextFunction } from 'express';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
-import { requireAuth, signStationToken, type AuthRequest } from './src/middleware/auth.ts';
+import { WebSocketServer, WebSocket } from 'ws';
+import { adminAuth } from './src/lib/firebase-admin.ts';
+import { onStationSync, startPostgresSyncListener } from './src/lib/realtime.ts';
+import {
+  requireAuth,
+  signStationToken,
+  verifyStationToken,
+  type AuthRequest,
+} from './src/middleware/auth.ts';
 import {
   answerJohnKenFromDb,
   changeCustomerPassword,
@@ -159,9 +168,33 @@ function sanitizeApkDisplayName(raw: string): string {
   return `${base}.zip`;
 }
 
+async function verifySocketToken(token: string): Promise<boolean> {
+  if (!token) return false;
+  if (token.startsWith('jk.')) {
+    const payload = verifyStationToken(token);
+    if (!payload) return false;
+    const user = await getUserById(payload.userId);
+    return Boolean(user && user.uid === payload.uid);
+  }
+  try {
+    await adminAuth.verifyIdToken(token);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function startServer() {
   const app = express();
+  app.set('etag', false);
   app.use(express.json({ limit: '1mb' }));
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('Surrogate-Control', 'no-store');
+    next();
+  });
 
   // Auth status (checks lazily on incoming request)
   app.get('/api/auth/status', async (_req, res) => {
@@ -917,8 +950,115 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
+
+  const pingInterval = setInterval(() => {
+    for (const client of wss.clients) {
+      const tracked = client as WebSocket & { isAlive?: boolean };
+      if (tracked.isAlive === false) {
+        client.terminate();
+        continue;
+      }
+      tracked.isAlive = false;
+      try {
+        client.ping();
+      } catch {
+        // ignore
+      }
+    }
+  }, 25000);
+
+  wss.on('close', () => {
+    clearInterval(pingInterval);
+  });
+
+  wss.on('connection', (ws) => {
+    const tracked = ws as WebSocket & { isAlive?: boolean };
+    tracked.isAlive = true;
+    let authenticated = false;
+    let unsubscribeSync: (() => void) | null = null;
+
+    const authTimer = setTimeout(() => {
+      if (!authenticated) {
+        try {
+          ws.close(4001, 'Authentication timeout');
+        } catch {
+          // ignore
+        }
+      }
+    }, 10000);
+
+    ws.on('pong', () => {
+      tracked.isAlive = true;
+    });
+
+    ws.on('message', (raw) => {
+      void (async () => {
+        try {
+          const text = typeof raw === 'string' ? raw : raw.toString('utf8');
+          const msg = JSON.parse(text) as { type?: string; token?: string };
+          if (msg?.type === 'auth' && typeof msg.token === 'string') {
+            const valid = await verifySocketToken(msg.token.trim());
+            if (!valid) {
+              try {
+                ws.close(4003, 'Unauthorized');
+              } catch {
+                // ignore
+              }
+              return;
+            }
+            const firstAuth = !authenticated;
+            authenticated = true;
+            clearTimeout(authTimer);
+            if (firstAuth && !unsubscribeSync) {
+              unsubscribeSync = onStationSync((rev) => {
+                if (authenticated && ws.readyState === WebSocket.OPEN) {
+                  ws.send(JSON.stringify({ type: 'sync', rev }));
+                }
+              });
+            }
+            if (ws.readyState === WebSocket.OPEN) {
+              const rev = await getStationRevision().catch(() => 0);
+              ws.send(JSON.stringify({ type: 'auth_ok', rev }));
+            }
+          }
+        } catch {
+          // ignore malformed frames
+        }
+      })();
+    });
+
+    const cleanup = () => {
+      clearTimeout(authTimer);
+      if (unsubscribeSync) {
+        unsubscribeSync();
+        unsubscribeSync = null;
+      }
+    };
+
+    ws.on('close', cleanup);
+    ws.on('error', cleanup);
+  });
+
+  httpServer.on('upgrade', (request, socket, head) => {
+    try {
+      const reqUrl = new URL(request.url || '/', 'http://localhost');
+      if (reqUrl.pathname === '/ws/sync') {
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          wss.emit('connection', ws, request);
+        });
+      } else if (process.env.NODE_ENV === 'production') {
+        socket.destroy();
+      }
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`John-Kenneth Water Refilling Station running on http://0.0.0.0:${PORT}`);
+    startPostgresSyncListener();
   });
 }
 

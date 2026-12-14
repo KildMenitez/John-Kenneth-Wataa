@@ -9,7 +9,7 @@ import {
   type ConfirmState,
   type ToastMessage,
 } from './components/ToastAndConfirm';
-import { apiRequest } from './lib/api';
+import { ApiError, apiRequest } from './lib/api';
 import { getFreshIdToken, logOut, subscribeToAuth } from './lib/firebase';
 import type { PublicCustomerAccount, StationState, UserRole } from './types';
 
@@ -22,6 +22,8 @@ const EMPTY_STATE: StationState = {
   account: null,
 };
 
+const LOCAL_SYNC_STORAGE_KEY = 'jk_station_sync_ping';
+
 export default function App() {
   const isPhoneDownloadPage =
     typeof window !== 'undefined' &&
@@ -31,6 +33,7 @@ export default function App() {
   const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
   const [authRole, setAuthRole] = useState<UserRole | null>(null);
   const [authToken, setAuthToken] = useState<string | null>(null);
+  const [sessionEpoch, setSessionEpoch] = useState(0);
   const [customerAccount, setCustomerAccount] = useState<PublicCustomerAccount | null>(null);
   const [stationState, setStationState] = useState<StationState>(EMPTY_STATE);
   const [toast, setToast] = useState<ToastMessage | null>(null);
@@ -41,6 +44,11 @@ export default function App() {
   const syncChannelRef = useRef<BroadcastChannel | null>(null);
   const authTokenRef = useRef<string | null>(null);
   authTokenRef.current = authToken;
+
+  const syncInFlightRef = useRef(false);
+  const pendingForceRef = useRef(false);
+  const wsConnectedRef = useRef(false);
+  const wsRef = useRef<WebSocket | null>(null);
 
   const notify = useCallback((type: 'success' | 'error', text: string) => {
     setToast({ id: Date.now(), type, text });
@@ -65,34 +73,96 @@ export default function App() {
     void checkAuthStatus();
   }, [checkAuthStatus]);
 
-  const resolveActiveToken = useCallback(async (overrideToken?: string): Promise<string | null> => {
-    if (overrideToken) return overrideToken;
-    const current = authTokenRef.current;
-    if (current && current.startsWith('jk.')) return current;
-    return (await getFreshIdToken()) ?? current;
-  }, []);
+  const resolveActiveToken = useCallback(
+    async (overrideToken?: string, forceRefresh = false): Promise<string | null> => {
+      if (overrideToken) return overrideToken;
+      const current = authTokenRef.current;
+      if (current && current.startsWith('jk.')) return current;
+      return (await getFreshIdToken(forceRefresh)) ?? current;
+    },
+    []
+  );
+
+  const handleSessionExpired = useCallback(() => {
+    document.documentElement.classList.remove('dark');
+    authTokenRef.current = null;
+    lastRevRef.current = 0;
+    setAuthRole(null);
+    setAuthToken(null);
+    setCustomerAccount(null);
+    setStationState(EMPTY_STATE);
+    void checkAuthStatus();
+    notify('error', 'Your session expired. Please sign in again.');
+  }, [checkAuthStatus, notify]);
 
   const syncFromServer = useCallback(
     async (force = false, overrideToken?: string) => {
-      const activeToken = await resolveActiveToken(overrideToken);
-      if (!activeToken) return;
+      if (syncInFlightRef.current) {
+        if (force) pendingForceRef.current = true;
+        return;
+      }
+
+      syncInFlightRef.current = true;
+      let runForce = force;
+      let tokenOverride = overrideToken;
+
       try {
-        if (!force) {
-          const revRes = await apiRequest<{ rev: number }>('/api/rev', { token: activeToken });
-          if (revRes.rev === lastRevRef.current) return;
+        while (true) {
+          pendingForceRef.current = false;
+          const activeToken = await resolveActiveToken(tokenOverride);
+          tokenOverride = undefined;
+          if (!activeToken) break;
+
+          try {
+            let shouldFetchState = runForce || lastRevRef.current === 0;
+            if (!shouldFetchState) {
+              const revRes = await apiRequest<{ rev: number }>('/api/rev', {
+                token: activeToken,
+              });
+              shouldFetchState = revRes.rev !== lastRevRef.current;
+            }
+
+            if (shouldFetchState) {
+              const nextState = await apiRequest<StationState>('/api/state', {
+                token: activeToken,
+              });
+              const nextRev = nextState.rev || 0;
+              if (runForce || nextRev >= lastRevRef.current || nextRev !== lastRevRef.current) {
+                lastRevRef.current = nextRev;
+                setStationState(nextState);
+                if (nextState.account) {
+                  setCustomerAccount(nextState.account);
+                }
+              }
+              if (!activeToken.startsWith('jk.') && activeToken !== authTokenRef.current) {
+                authTokenRef.current = activeToken;
+                setAuthToken(activeToken);
+              }
+            }
+          } catch (err) {
+            if (err instanceof ApiError && err.status === 401) {
+              if (activeToken.startsWith('jk.')) {
+                handleSessionExpired();
+                break;
+              }
+              const refreshed = await resolveActiveToken(undefined, true);
+              if (!refreshed) {
+                handleSessionExpired();
+                break;
+              }
+              authTokenRef.current = refreshed;
+              setAuthToken(refreshed);
+            }
+          }
+
+          if (!pendingForceRef.current) break;
+          runForce = true;
         }
-        const nextState = await apiRequest<StationState>('/api/state', { token: activeToken });
-        lastRevRef.current = nextState.rev || 0;
-        setAuthToken(activeToken);
-        setStationState(nextState);
-        if (nextState.account) {
-          setCustomerAccount(nextState.account);
-        }
-      } catch {
-        // ignore transient polling failure
+      } finally {
+        syncInFlightRef.current = false;
       }
     },
-    [resolveActiveToken]
+    [handleSessionExpired, resolveActiveToken]
   );
 
   // Restore Firebase Google session if one exists on load
@@ -129,8 +199,10 @@ export default function App() {
         }>('/api/auth/session', { token: idToken });
         setNeedsAdminSetup(session.needsAdminSetup);
         setAuthRole(session.role);
+        authTokenRef.current = idToken;
         setAuthToken(idToken);
         setCustomerAccount(session.role === 'customer' ? session.account : null);
+        setSessionEpoch((n) => n + 1);
         lastRevRef.current = 0;
         await syncFromServer(true, idToken);
       } catch {
@@ -149,40 +221,191 @@ export default function App() {
     } catch {
       // ignore
     }
+    try {
+      window.localStorage.setItem(LOCAL_SYNC_STORAGE_KEY, String(Date.now()));
+    } catch {
+      // ignore
+    }
   }, []);
 
   useEffect(() => {
-    if (typeof BroadcastChannel === 'undefined') return;
-    const ch = new BroadcastChannel('jk_station_sync');
-    syncChannelRef.current = ch;
-    ch.onmessage = () => {
-      void syncFromServer(true);
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === LOCAL_SYNC_STORAGE_KEY) {
+        void syncFromServer(true);
+      }
     };
+    window.addEventListener('storage', onStorage);
+
+    let ch: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      ch = new BroadcastChannel('jk_station_sync');
+      syncChannelRef.current = ch;
+      ch.onmessage = () => {
+        void syncFromServer(true);
+      };
+    }
+
     return () => {
-      ch.close();
-      syncChannelRef.current = null;
+      window.removeEventListener('storage', onStorage);
+      if (ch) {
+        ch.close();
+        syncChannelRef.current = null;
+      }
     };
   }, [syncFromServer]);
 
-  useEffect(() => {
-    if (!authToken) return;
-    const interval = window.setInterval(() => {
-      void syncFromServer(false);
-    }, 2000);
+  // Real-time WebSocket push + resilient fallback polling
+  const isAuthenticated = Boolean(authToken && authRole) && !isPhoneDownloadPage;
 
-    const onFocus = () => void syncFromServer(false);
+  useEffect(() => {
+    if (!isAuthenticated) return;
+
+    let disposed = false;
+    let reconnectTimer: number | null = null;
+    let pollTimer: number | null = null;
+    let backoffMs = 1000;
+
+    const schedulePoll = () => {
+      if (disposed) return;
+      if (pollTimer !== null) {
+        window.clearTimeout(pollTimer);
+      }
+      const delay = wsConnectedRef.current ? 4000 : 1500;
+      pollTimer = window.setTimeout(() => {
+        void syncFromServer(false).finally(schedulePoll);
+      }, delay);
+    };
+
+    const connectSocket = async () => {
+      if (disposed) return;
+      const token = await resolveActiveToken();
+      if (!token || disposed) return;
+
+      const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${wsProtocol}//${window.location.host}/ws/sync`;
+
+      try {
+        const ws = new WebSocket(wsUrl);
+        wsRef.current = ws;
+
+        ws.onopen = () => {
+          if (disposed) {
+            ws.close();
+            return;
+          }
+          backoffMs = 1000;
+          void resolveActiveToken().then((fresh) => {
+            if (fresh && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'auth', token: fresh }));
+            }
+          });
+        };
+
+        ws.onmessage = (event) => {
+          if (disposed) return;
+          try {
+            const msg = JSON.parse(String(event.data || '{}')) as {
+              type?: string;
+              rev?: number;
+            };
+            if (msg.type === 'auth_ok') {
+              wsConnectedRef.current = true;
+              const serverRev = Number(msg.rev) || 0;
+              if (serverRev === 0 || serverRev !== lastRevRef.current) {
+                void syncFromServer(true);
+              }
+            } else if (msg.type === 'sync') {
+              const serverRev = Number(msg.rev) || 0;
+              if (serverRev === 0 || serverRev !== lastRevRef.current) {
+                void syncFromServer(true);
+              }
+            }
+          } catch {
+            // ignore
+          }
+        };
+
+        ws.onclose = () => {
+          wsConnectedRef.current = false;
+          if (wsRef.current === ws) {
+            wsRef.current = null;
+          }
+          if (!disposed) {
+            const wait = backoffMs;
+            backoffMs = Math.min(10000, backoffMs * 2);
+            reconnectTimer = window.setTimeout(() => {
+              void connectSocket();
+            }, wait);
+          }
+        };
+
+        ws.onerror = () => {
+          wsConnectedRef.current = false;
+        };
+      } catch {
+        wsConnectedRef.current = false;
+        if (!disposed) {
+          const wait = backoffMs;
+          backoffMs = Math.min(10000, backoffMs * 2);
+          reconnectTimer = window.setTimeout(() => {
+            void connectSocket();
+          }, wait);
+        }
+      }
+    };
+
+    void connectSocket();
+    schedulePoll();
+
+    const onFocus = () => {
+      void syncFromServer(true);
+      if (!wsConnectedRef.current && !wsRef.current) {
+        void connectSocket();
+      }
+    };
     const onVisibility = () => {
-      if (!document.hidden) void syncFromServer(false);
+      if (!document.hidden) {
+        void syncFromServer(true);
+        if (!wsConnectedRef.current && !wsRef.current) {
+          void connectSocket();
+        }
+      }
+    };
+    const onOnline = () => {
+      void syncFromServer(true);
+      if (!wsConnectedRef.current && !wsRef.current) {
+        void connectSocket();
+      }
     };
 
     window.addEventListener('focus', onFocus);
+    window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVisibility);
+
     return () => {
-      window.clearInterval(interval);
+      disposed = true;
+      wsConnectedRef.current = false;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (pollTimer !== null) window.clearTimeout(pollTimer);
+      if (wsRef.current) {
+        try {
+          wsRef.current.close();
+        } catch {
+          // ignore
+        }
+        wsRef.current = null;
+      }
       window.removeEventListener('focus', onFocus);
+      window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [authToken, syncFromServer]);
+  }, [isAuthenticated, sessionEpoch, resolveActiveToken, syncFromServer]);
+
+  // Keep open WebSocket updated if token rotates (e.g. Firebase refresh)
+  useEffect(() => {
+    if (!authToken || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+    wsRef.current.send(JSON.stringify({ type: 'auth', token: authToken }));
+  }, [authToken]);
 
   async function handleAuthSuccess(payload: {
     role: UserRole;
@@ -190,9 +413,11 @@ export default function App() {
     account: PublicCustomerAccount | null;
   }) {
     setAuthRole(payload.role);
+    authTokenRef.current = payload.token;
     setAuthToken(payload.token);
     setCustomerAccount(payload.account);
     setNeedsAdminSetup(false);
+    setSessionEpoch((n) => n + 1);
     lastRevRef.current = 0;
     await syncFromServer(true, payload.token);
   }
@@ -204,6 +429,7 @@ export default function App() {
     } catch {
       // ignore
     }
+    authTokenRef.current = null;
     setAuthRole(null);
     setAuthToken(null);
     setCustomerAccount(null);
@@ -256,7 +482,10 @@ export default function App() {
           state={stationState}
           onAccountUpdate={(acc, newToken) => {
             setCustomerAccount(acc);
-            if (newToken) setAuthToken(newToken);
+            if (newToken) {
+              authTokenRef.current = newToken;
+              setAuthToken(newToken);
+            }
           }}
           onRefresh={() => syncFromServer(true)}
           onBroadcastSync={broadcastSync}

@@ -2,8 +2,21 @@ import { getFreshIdToken } from './firebase';
 
 export const PRICE_PER_GALLON = 20;
 
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
 export function formatPeso(amount: number): string {
   return `₱ ${Number(amount || 0).toFixed(2)}`;
+}
+
+function appendCacheBuster(url: string): string {
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}_t=${Date.now()}`;
 }
 
 export async function apiRequest<T>(
@@ -14,25 +27,46 @@ export async function apiRequest<T>(
     body?: unknown;
   } = {}
 ): Promise<T> {
-  const headers: Record<string, string> = {};
-  const bearerToken = options.token ?? (await getFreshIdToken());
-  if (bearerToken) {
-    headers['Authorization'] = `Bearer ${bearerToken}`;
-  }
-  if (options.body !== undefined) {
-    headers['Content-Type'] = 'application/json';
+  const method = options.method || 'GET';
+  let bearerToken = options.token ?? (await getFreshIdToken());
+
+  const executeFetch = async (activeToken: string | null) => {
+    const headers: Record<string, string> = {};
+    if (activeToken) {
+      headers['Authorization'] = `Bearer ${activeToken}`;
+    }
+    if (options.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    const targetUrl = method === 'GET' ? appendCacheBuster(url) : url;
+    return fetch(targetUrl, {
+      method,
+      headers,
+      cache: 'no-store',
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+  };
+
+  let res = await executeFetch(bearerToken);
+
+  // If a Firebase ID token expired right before the request, force-refresh once and retry
+  if (res.status === 401 && (!bearerToken || !bearerToken.startsWith('jk.'))) {
+    const refreshed = await getFreshIdToken(true);
+    if (refreshed && refreshed !== bearerToken) {
+      bearerToken = refreshed;
+      res = await executeFetch(bearerToken);
+    }
   }
 
-  const res = await fetch(url, {
-    method: options.method || 'GET',
-    headers,
-    cache: 'no-store',
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
+  let data: (T & { ok?: boolean; error?: string }) | null = null;
+  try {
+    data = (await res.json()) as T & { ok?: boolean; error?: string };
+  } catch {
+    data = null;
+  }
 
-  const data = (await res.json()) as T & { ok?: boolean; error?: string };
-  if (!res.ok || data.ok === false) {
-    throw new Error(data.error || 'Request failed');
+  if (!res.ok || !data || data.ok === false) {
+    throw new ApiError(res.status, data?.error || 'Request failed');
   }
   return data;
 }
@@ -43,7 +77,7 @@ export async function downloadAuthenticatedFile(
   fallbackFilename: string
 ): Promise<void> {
   const bearerToken = (await getFreshIdToken()) || token;
-  const res = await fetch(url, {
+  const res = await fetch(appendCacheBuster(url), {
     method: 'GET',
     headers: {
       Authorization: `Bearer ${bearerToken}`,

@@ -10,6 +10,7 @@ import {
   transactions,
   users,
 } from './schema.ts';
+import { publishStationSync } from '../lib/realtime.ts';
 import type {
   CustomerRecord,
   FulfillmentMethod,
@@ -347,18 +348,22 @@ export async function setupFirstAdmin(uid: string, password: string, confirmPass
     }
 
     const passwordHash = hashPassword(password);
+    let nextRev = 0;
     await db.transaction(async (tx) => {
-      await tx
+      const [updated] = await tx
         .update(stationSettings)
         .set({
           adminPasswordHash: passwordHash,
           revision: sql`${stationSettings.revision} + 1`,
           updatedAt: new Date(),
         })
-        .where(eq(stationSettings.id, 1));
+        .where(eq(stationSettings.id, 1))
+        .returning({ revision: stationSettings.revision });
+      nextRev = updated?.revision ?? 0;
 
       await tx.update(users).set({ role: 'admin' }).where(eq(users.uid, uid));
     });
+    void publishStationSync(nextRev);
   } catch (error) {
     wrapDbError('setupFirstAdmin failed', error);
   }
@@ -382,15 +387,17 @@ export async function setupFirstAdminPublic(
     }
 
     const passwordHash = hashPassword(password);
-    await db
+    const [updated] = await db
       .update(stationSettings)
       .set({
         adminPasswordHash: passwordHash,
         revision: sql`${stationSettings.revision} + 1`,
         updatedAt: new Date(),
       })
-      .where(eq(stationSettings.id, 1));
+      .where(eq(stationSettings.id, 1))
+      .returning({ revision: stationSettings.revision });
 
+    void publishStationSync(updated?.revision ?? 0);
     return await getOrCreateLocalAdminUser();
   } catch (error) {
     wrapDbError('setupFirstAdminPublic failed', error);
@@ -503,11 +510,13 @@ export async function registerCustomerAccount(params: {
       })
       .returning();
 
-    await db
+    const [updatedSettings] = await db
       .update(stationSettings)
       .set({ revision: sql`${stationSettings.revision} + 1`, updatedAt: new Date() })
-      .where(eq(stationSettings.id, 1));
+      .where(eq(stationSettings.id, 1))
+      .returning({ revision: stationSettings.revision });
 
+    void publishStationSync(updatedSettings?.revision ?? 0);
     return created;
   } catch (error) {
     wrapDbError('registerCustomerAccount failed', error);
@@ -736,6 +745,7 @@ export async function recordStationSale(
     const changeValue = cash >= total ? Math.round((cash - total) * 100) / 100 : 0;
     const { date, time, dateTime } = formatNowParts();
 
+    let nextRev = 0;
     await db.transaction(async (tx) => {
       const existingCust = await tx
         .select()
@@ -798,7 +808,7 @@ export async function recordStationSale(
         dateTime,
       });
 
-      await tx
+      const [updatedSettings] = await tx
         .update(stationSettings)
         .set({
           lifetimeSales: sql`ROUND((${stationSettings.lifetimeSales} + ${total})::numeric, 2)::double precision`,
@@ -806,8 +816,11 @@ export async function recordStationSale(
           revision: sql`${stationSettings.revision} + 1`,
           updatedAt: new Date(),
         })
-        .where(eq(stationSettings.id, 1));
+        .where(eq(stationSettings.id, 1))
+        .returning({ revision: stationSettings.revision });
+      nextRev = updatedSettings?.revision ?? 0;
     });
+    void publishStationSync(nextRev);
   } catch (error) {
     wrapDbError('recordStationSale failed', error);
   }
@@ -831,6 +844,7 @@ export async function placeCustomerOrder(
     const { date, time, dateTime } = formatNowParts();
     const orderCode = `ORD-${Date.now()}-${crypto.randomInt(100, 999)}`;
 
+    let nextRev = 0;
     await db.transaction(async (tx) => {
       await tx.insert(onlineOrders).values({
         orderCode,
@@ -853,14 +867,17 @@ export async function placeCustomerOrder(
         timestampMs: Date.now(),
       });
 
-      await tx
+      const [updatedSettings] = await tx
         .update(stationSettings)
         .set({
           revision: sql`${stationSettings.revision} + 1`,
           updatedAt: new Date(),
         })
-        .where(eq(stationSettings.id, 1));
+        .where(eq(stationSettings.id, 1))
+        .returning({ revision: stationSettings.revision });
+      nextRev = updatedSettings?.revision ?? 0;
     });
+    void publishStationSync(nextRev);
   } catch (error) {
     wrapDbError('placeCustomerOrder failed', error);
   }
@@ -895,16 +912,20 @@ export async function updateOnlineOrderStatus(
       if (newStatus !== 'Cancelled' || order.status !== 'Pending') {
         throw new StationValidationError(400, 'Only pending orders can be cancelled.');
       }
+      let nextRev = 0;
       await db.transaction(async (tx) => {
         await tx
           .update(onlineOrders)
           .set({ status: 'Cancelled' })
           .where(eq(onlineOrders.id, order.id));
-        await tx
+        const [updatedSettings] = await tx
           .update(stationSettings)
           .set({ revision: sql`${stationSettings.revision} + 1`, updatedAt: new Date() })
-          .where(eq(stationSettings.id, 1));
+          .where(eq(stationSettings.id, 1))
+          .returning({ revision: stationSettings.revision });
+        nextRev = updatedSettings?.revision ?? 0;
       });
+      void publishStationSync(nextRev);
       return {};
     }
 
@@ -912,16 +933,20 @@ export async function updateOnlineOrderStatus(
       if (order.status === 'Completed') {
         throw new StationValidationError(400, 'Completed orders cannot be cancelled.');
       }
+      let nextRev = 0;
       await db.transaction(async (tx) => {
         await tx
           .update(onlineOrders)
           .set({ status: 'Cancelled' })
           .where(eq(onlineOrders.id, order.id));
-        await tx
+        const [updatedSettings] = await tx
           .update(stationSettings)
           .set({ revision: sql`${stationSettings.revision} + 1`, updatedAt: new Date() })
-          .where(eq(stationSettings.id, 1));
+          .where(eq(stationSettings.id, 1))
+          .returning({ revision: stationSettings.revision });
+        nextRev = updatedSettings?.revision ?? 0;
       });
+      void publishStationSync(nextRev);
       return {};
     }
 
@@ -929,16 +954,20 @@ export async function updateOnlineOrderStatus(
       if (order.status !== 'Pending') {
         throw new StationValidationError(400, 'Only pending orders can be marked Out for Delivery.');
       }
+      let nextRev = 0;
       await db.transaction(async (tx) => {
         await tx
           .update(onlineOrders)
           .set({ status: 'Out for Delivery' })
           .where(eq(onlineOrders.id, order.id));
-        await tx
+        const [updatedSettings] = await tx
           .update(stationSettings)
           .set({ revision: sql`${stationSettings.revision} + 1`, updatedAt: new Date() })
-          .where(eq(stationSettings.id, 1));
+          .where(eq(stationSettings.id, 1))
+          .returning({ revision: stationSettings.revision });
+        nextRev = updatedSettings?.revision ?? 0;
       });
+      void publishStationSync(nextRev);
       return {};
     }
 
@@ -955,6 +984,7 @@ export async function updateOnlineOrderStatus(
         labelNote,
         order.userId
       );
+      let nextRev = 0;
       await db.transaction(async (tx) => {
         await tx
           .update(onlineOrders)
@@ -963,11 +993,14 @@ export async function updateOnlineOrderStatus(
             completedAt: formatNowParts().dateTime,
           })
           .where(eq(onlineOrders.id, order.id));
-        await tx
+        const [updatedSettings] = await tx
           .update(stationSettings)
           .set({ revision: sql`${stationSettings.revision} + 1`, updatedAt: new Date() })
-          .where(eq(stationSettings.id, 1));
+          .where(eq(stationSettings.id, 1))
+          .returning({ revision: stationSettings.revision });
+        nextRev = updatedSettings?.revision ?? 0;
       });
+      void publishStationSync(nextRev);
       return { customerName: order.customerName };
     }
 
@@ -991,13 +1024,17 @@ export async function deleteOnlineOrder(orderCode: string) {
       throw new StationValidationError(404, 'Order not found.');
     }
 
+    let nextRev = 0;
     await db.transaction(async (tx) => {
       await tx.delete(onlineOrders).where(eq(onlineOrders.id, order.id));
-      await tx
+      const [updatedSettings] = await tx
         .update(stationSettings)
         .set({ revision: sql`${stationSettings.revision} + 1`, updatedAt: new Date() })
-        .where(eq(stationSettings.id, 1));
+        .where(eq(stationSettings.id, 1))
+        .returning({ revision: stationSettings.revision });
+      nextRev = updatedSettings?.revision ?? 0;
     });
+    void publishStationSync(nextRev);
   } catch (error) {
     wrapDbError('deleteOnlineOrder failed', error);
   }
@@ -1049,6 +1086,7 @@ export async function submitOrderFeedback(
     }
 
     const feedbackAt = formatNowParts().dateTime;
+    let nextRev = 0;
     await db.transaction(async (tx) => {
       await tx
         .update(onlineOrders)
@@ -1058,11 +1096,14 @@ export async function submitOrderFeedback(
           feedbackAt,
         })
         .where(eq(onlineOrders.id, order.id));
-      await tx
+      const [updatedSettings] = await tx
         .update(stationSettings)
         .set({ revision: sql`${stationSettings.revision} + 1`, updatedAt: new Date() })
-        .where(eq(stationSettings.id, 1));
+        .where(eq(stationSettings.id, 1))
+        .returning({ revision: stationSettings.revision });
+      nextRev = updatedSettings?.revision ?? 0;
     });
+    void publishStationSync(nextRev);
   } catch (error) {
     wrapDbError('submitOrderFeedback failed', error);
   }
@@ -1084,10 +1125,11 @@ export async function deleteCustomerRecord(name: string) {
 
     const totalUnits = target.roundCount + target.slimCount;
 
+    let nextRev = 0;
     await db.transaction(async (tx) => {
       await tx.delete(transactions).where(ilike(transactions.name, target.name));
       await tx.delete(customers).where(eq(customers.id, target.id));
-      await tx
+      const [updatedSettings] = await tx
         .update(stationSettings)
         .set({
           lifetimeSales: sql`GREATEST(0, ROUND((${stationSettings.lifetimeSales} - ${target.totalAmountSpent})::numeric, 2)::double precision)`,
@@ -1095,8 +1137,11 @@ export async function deleteCustomerRecord(name: string) {
           revision: sql`${stationSettings.revision} + 1`,
           updatedAt: new Date(),
         })
-        .where(eq(stationSettings.id, 1));
+        .where(eq(stationSettings.id, 1))
+        .returning({ revision: stationSettings.revision });
+      nextRev = updatedSettings?.revision ?? 0;
     });
+    void publishStationSync(nextRev);
   } catch (error) {
     wrapDbError('deleteCustomerRecord failed', error);
   }
@@ -1148,11 +1193,13 @@ export async function updateCustomerProfile(
       .where(eq(users.id, user.id))
       .returning();
 
-    await db
+    const [updatedSettings] = await db
       .update(stationSettings)
       .set({ revision: sql`${stationSettings.revision} + 1`, updatedAt: new Date() })
-      .where(eq(stationSettings.id, 1));
+      .where(eq(stationSettings.id, 1))
+      .returning({ revision: stationSettings.revision });
 
+    void publishStationSync(updatedSettings?.revision ?? 0);
     return toPublicAccount(updated);
   } catch (error) {
     wrapDbError('updateCustomerProfile failed', error);
