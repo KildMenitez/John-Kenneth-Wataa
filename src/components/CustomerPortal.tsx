@@ -18,13 +18,12 @@ import {
   Minus,
   Search,
   Download,
-  RotateCw,
   Clock,
   Save,
   KeyRound,
-  Sun,
-  Moon,
   ArrowRight,
+  MessageSquare,
+  Star,
 } from 'lucide-react';
 import {
   apiRequest,
@@ -39,10 +38,14 @@ import type {
   OnlineOrder,
   PublicCustomerAccount,
   StationState,
-  ThemeMode,
 } from '../types';
 
-type CustomerSection = 'cust-dashboard' | 'cust-order' | 'cust-history' | 'cust-profile';
+type CustomerSection =
+  | 'cust-dashboard'
+  | 'cust-order'
+  | 'cust-history'
+  | 'cust-feedback'
+  | 'cust-profile';
 type OrderTab = 'place' | 'requests';
 
 interface CustomerPortalProps {
@@ -128,6 +131,12 @@ export function CustomerPortal({
   const [confPass, setConfPass] = useState('');
   const [passBusy, setPassBusy] = useState(false);
 
+  // Order feedback modal state
+  const [feedbackOrder, setFeedbackOrder] = useState<OnlineOrder | null>(null);
+  const [feedbackRating, setFeedbackRating] = useState(5);
+  const [feedbackComment, setFeedbackComment] = useState('');
+  const [feedbackBusy, setFeedbackBusy] = useState(false);
+
   useEffect(() => {
     setProfFullName(account.fullName);
     setProfUsername(account.username);
@@ -137,11 +146,8 @@ export function CustomerPortal({
   }, [account]);
 
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', account.theme === 'dark');
-    return () => {
-      document.documentElement.classList.remove('dark');
-    };
-  }, [account.theme]);
+    document.documentElement.classList.remove('dark');
+  }, []);
 
   const fullLower = account.fullName.trim().toLowerCase();
   const userLower = account.username.trim().toLowerCase();
@@ -161,6 +167,9 @@ export function CustomerPortal({
   const activeReqList = myOrders.filter(
     (o) => o.status === 'Pending' || o.status === 'Out for Delivery'
   );
+
+  const completedOrders = myOrders.filter((o) => o.status === 'Completed');
+  const pendingFeedbackCount = completedOrders.filter((o) => !o.feedbackRating).length;
 
   const onlineHist: HistoryEntry[] = myOrders
     .filter((o) => o.status !== 'Completed')
@@ -277,15 +286,35 @@ export function CustomerPortal({
     });
   }
 
-  function handleReorder(roundQty?: number, slimQty?: number) {
-    const r = Number(roundQty) || 0;
-    const s = Number(slimQty) || 0;
-    const useRound = r === 0 && s === 0 ? 1 : r;
-    setQtyRound(useRound);
-    setCheckRound(useRound > 0);
-    setQtySlim(s);
-    setCheckSlim(s > 0);
-    openOrderTab('place');
+  function openFeedbackModal(order: OnlineOrder) {
+    setFeedbackOrder(order);
+    setFeedbackRating(order.feedbackRating ?? 5);
+    setFeedbackComment(order.feedbackComment ?? '');
+  }
+
+  async function handleSubmitFeedback(e: FormEvent) {
+    e.preventDefault();
+    if (!feedbackOrder || feedbackBusy) return;
+    setFeedbackBusy(true);
+    try {
+      await apiRequest('/api/orders/feedback', {
+        method: 'POST',
+        token,
+        body: {
+          orderId: feedbackOrder.id,
+          rating: feedbackRating,
+          comment: feedbackComment.trim(),
+        },
+      });
+      onBroadcastSync();
+      await onRefresh();
+      onNotify('success', 'Thank you for your feedback!');
+      setFeedbackOrder(null);
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to submit feedback.');
+    } finally {
+      setFeedbackBusy(false);
+    }
   }
 
   async function handleSaveProfile(e: FormEvent) {
@@ -295,7 +324,6 @@ export function CustomerPortal({
       const res = await apiRequest<{
         ok: true;
         account: PublicCustomerAccount;
-        token: string;
       }>('/api/profile/update', {
         method: 'POST',
         token,
@@ -307,7 +335,7 @@ export function CustomerPortal({
           address: profAddress.trim(),
         },
       });
-      onAccountUpdate(res.account, res.token);
+      onAccountUpdate(res.account);
       setOrderPhone(res.account.phone);
       setOrderAddress(res.account.address);
       onBroadcastSync();
@@ -344,20 +372,6 @@ export function CustomerPortal({
     }
   }
 
-  async function handleThemeChange(mode: ThemeMode) {
-    onAccountUpdate({ ...account, theme: mode });
-    try {
-      await apiRequest('/api/profile/theme', {
-        method: 'POST',
-        token,
-        body: { theme: mode },
-      });
-      onBroadcastSync();
-    } catch {
-      // non-fatal
-    }
-  }
-
   async function handleExportStatement() {
     if (myHistory.length === 0) {
       onNotify('error', 'No order history available to export.');
@@ -374,54 +388,59 @@ export function CustomerPortal({
     }
   }
 
-  function renderOrderRequestsRows(list: OnlineOrder[]) {
-    return list.map((o) => (
-      <tr
-        key={o.id}
-        className="border-b border-slate-100 last:border-none hover:bg-slate-50/70 dark:border-slate-800 dark:hover:bg-slate-800/40"
-      >
-        <td className="px-4 py-3.5 font-mono text-xs text-slate-600 tabular-nums dark:text-slate-300">
-          <span className="inline-flex items-center gap-1.5">
-            <Clock className="h-3.5 w-3.5 text-slate-400" />
-            {o.dateTime}
-          </span>
-        </td>
-        <td className="px-4 py-3.5">
-          <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            {o.fulfillment} (Cash)
+  function renderOrderRequestCards(list: OnlineOrder[], showCancel = false) {
+    return (
+      <div className="space-y-3">
+        {list.map((o) => (
+          <div key={o.id} className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                  <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+                    <Clock className="h-3.5 w-3.5 text-slate-400" />
+                    {o.dateTime}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>{o.fulfillment} (Cash)</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono font-semibold text-slate-800 tabular-nums">
+                    {formatPeso(o.total)}
+                  </span>
+                </div>
+                <div className="mt-1 text-sm font-semibold text-slate-900">
+                  {formatUnitsLabel(o.roundQty, o.slimQty, o.items)}
+                </div>
+                {(o.address || o.note) && (
+                  <div className="mt-0.5 text-xs text-slate-500">
+                    {o.address}
+                    {o.note ? ` · Note: ${o.note}` : ''}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <span
+                  className={`inline-block rounded-md border px-2.5 py-1 text-xs font-semibold whitespace-nowrap ${getBadgeStyle(
+                    o.status
+                  )}`}
+                >
+                  {o.status}
+                </span>
+                {showCancel && o.status === 'Pending' && (
+                  <button
+                    type="button"
+                    onClick={() => handleCancelOrder(o)}
+                    className="rounded-md bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-100 whitespace-nowrap"
+                  >
+                    Cancel
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
-          <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">{o.address}</div>
-        </td>
-        <td className="px-4 py-3.5 text-sm text-slate-700 dark:text-slate-200">
-          {formatUnitsLabel(o.roundQty, o.slimQty, o.items)}
-        </td>
-        <td className="px-4 py-3.5 font-mono text-sm font-semibold text-slate-900 tabular-nums dark:text-slate-100">
-          {formatPeso(o.total)}
-        </td>
-        <td className="px-4 py-3.5">
-          <span
-            className={`inline-block rounded-md border px-2 py-0.5 text-xs font-semibold whitespace-nowrap ${getBadgeStyle(
-              o.status
-            )}`}
-          >
-            {o.status}
-          </span>
-        </td>
-        <td className="px-4 py-3.5 text-right">
-          {o.status === 'Pending' ? (
-            <button
-              type="button"
-              onClick={() => handleCancelOrder(o)}
-              className="rounded-md bg-red-50 px-2.5 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100 dark:bg-red-950/60 dark:text-red-300 dark:hover:bg-red-900/70 whitespace-nowrap"
-            >
-              Cancel
-            </button>
-          ) : (
-            <span className="text-xs text-slate-400">—</span>
-          )}
-        </td>
-      </tr>
-    ));
+        ))}
+      </div>
+    );
   }
 
   const todayLabel = new Date().toLocaleDateString();
@@ -556,6 +575,30 @@ export function CustomerPortal({
 
           <button
             type="button"
+            onClick={() => navigateSection('cust-feedback')}
+            className={`flex items-center gap-3 rounded-lg px-3.5 py-2.5 text-left text-sm font-medium transition-colors whitespace-nowrap ${
+              section === 'cust-feedback'
+                ? 'bg-blue-600 text-white'
+                : 'text-slate-600 hover:bg-blue-50 hover:text-blue-600 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-blue-400'
+            }`}
+          >
+            <MessageSquare className="h-4 w-4 shrink-0" />
+            <span className="flex-1">Feedback</span>
+            {pendingFeedbackCount > 0 && (
+              <span
+                className={`rounded px-1.5 py-0.5 font-mono text-[11px] font-bold tabular-nums ${
+                  section === 'cust-feedback'
+                    ? 'bg-white/20 text-white'
+                    : 'bg-blue-100 text-blue-700'
+                }`}
+              >
+                {pendingFeedbackCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
             onClick={() => navigateSection('cust-profile')}
             className={`flex items-center gap-3 rounded-lg px-3.5 py-2.5 text-left text-sm font-medium transition-colors whitespace-nowrap ${
               section === 'cust-profile'
@@ -612,35 +655,35 @@ export function CustomerPortal({
                 </button>
               </div>
 
-              <div className="mb-8 grid grid-cols-1 gap-4 sm:grid-cols-3">
-                <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-                  <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              <div className="mx-auto mb-6 grid max-w-xl grid-cols-3 gap-2.5 sm:gap-4">
+                <div className="flex aspect-square flex-col items-center justify-center rounded-2xl border border-slate-200 bg-white p-2.5 text-center sm:p-5 dark:border-slate-800 dark:bg-slate-900">
+                  <div className="text-[11px] font-medium leading-tight text-slate-500 sm:text-xs dark:text-slate-400">
                     Total Round Gallons
                   </div>
-                  <div className="mt-2 font-mono text-2xl font-bold text-slate-900 tabular-nums dark:text-slate-100">
+                  <div className="mt-1.5 font-mono text-lg font-bold text-slate-900 tabular-nums sm:mt-2 sm:text-2xl dark:text-slate-100">
                     {record ? record.roundCount : 0}
                   </div>
                 </div>
-                <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-                  <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                <div className="flex aspect-square flex-col items-center justify-center rounded-2xl border border-slate-200 bg-white p-2.5 text-center sm:p-5 dark:border-slate-800 dark:bg-slate-900">
+                  <div className="text-[11px] font-medium leading-tight text-slate-500 sm:text-xs dark:text-slate-400">
                     Total Slim Gallons
                   </div>
-                  <div className="mt-2 font-mono text-2xl font-bold text-slate-900 tabular-nums dark:text-slate-100">
+                  <div className="mt-1.5 font-mono text-lg font-bold text-slate-900 tabular-nums sm:mt-2 sm:text-2xl dark:text-slate-100">
                     {record ? record.slimCount : 0}
                   </div>
                 </div>
-                <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-                  <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                <div className="flex aspect-square flex-col items-center justify-center rounded-2xl border border-slate-200 bg-white p-2.5 text-center sm:p-5 dark:border-slate-800 dark:bg-slate-900">
+                  <div className="text-[11px] font-medium leading-tight text-slate-500 sm:text-xs dark:text-slate-400">
                     Total Cash Paid
                   </div>
-                  <div className="mt-2 font-mono text-2xl font-bold text-slate-900 tabular-nums dark:text-slate-100">
+                  <div className="mt-1.5 max-w-full truncate font-mono text-[15px] font-bold text-slate-900 tabular-nums sm:mt-2 sm:text-2xl dark:text-slate-100">
                     {formatPeso(record ? record.totalAmountSpent : 0)}
                   </div>
                 </div>
               </div>
 
               {activeReqList.length > 0 && (
-                <div className="mb-8">
+                <div className="mb-6">
                   <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-lg font-bold text-slate-900 dark:text-slate-100">
                       Active Order Requests
@@ -654,92 +697,39 @@ export function CustomerPortal({
                       <ArrowRight className="h-3.5 w-3.5" />
                     </button>
                   </div>
-                  <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-                    <table className="w-full min-w-[660px] border-collapse text-left">
-                      <thead>
-                        <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-500 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-400">
-                          <th className="px-4 py-3">Date &amp; Time</th>
-                          <th className="px-4 py-3">Delivery / Method</th>
-                          <th className="px-4 py-3">Items</th>
-                          <th className="px-4 py-3">Total</th>
-                          <th className="px-4 py-3">Status</th>
-                          <th className="px-4 py-3 text-right">Action</th>
-                        </tr>
-                      </thead>
-                      <tbody>{renderOrderRequestsRows(activeReqList)}</tbody>
-                    </table>
-                  </div>
+                  {renderOrderRequestCards(activeReqList, true)}
                 </div>
               )}
 
-              <div>
-                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                  <h3 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+              <div className="space-y-3">
+                {completedOrders.length > 0 && (
+                  <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3.5 dark:border-slate-800 dark:bg-slate-900">
+                    <h3 className="text-sm font-bold text-slate-900 sm:text-base dark:text-slate-100">
+                      Previous Completed Orders
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => navigateSection('cust-feedback')}
+                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-semibold text-slate-700 transition-colors hover:border-blue-400 hover:text-blue-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 whitespace-nowrap shrink-0"
+                    >
+                      Give Feedback
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3.5 dark:border-slate-800 dark:bg-slate-900">
+                  <h3 className="text-sm font-bold text-slate-900 sm:text-base dark:text-slate-100">
                     Recent Transactions
                   </h3>
                   <button
                     type="button"
                     onClick={() => navigateSection('cust-history')}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-blue-400 hover:text-blue-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 whitespace-nowrap"
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-semibold text-slate-700 transition-colors hover:border-blue-400 hover:text-blue-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 whitespace-nowrap shrink-0"
                   >
                     View Full History
                     <ArrowRight className="h-3.5 w-3.5" />
                   </button>
-                </div>
-
-                <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-                  <table className="w-full min-w-[620px] border-collapse text-left">
-                    <thead>
-                      <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-500 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-400">
-                        <th className="px-4 py-3">Date &amp; Time</th>
-                        <th className="px-4 py-3">Order / Details</th>
-                        <th className="px-4 py-3">Gallons / Units</th>
-                        <th className="px-4 py-3">Amount</th>
-                        <th className="px-4 py-3">Status</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {myHistory.length === 0 ? (
-                        <tr>
-                          <td
-                            colSpan={5}
-                            className="px-4 py-8 text-center text-sm text-slate-500 dark:text-slate-400"
-                          >
-                            No orders recorded yet. Place your first water refill order!
-                          </td>
-                        </tr>
-                      ) : (
-                        myHistory.slice(0, 5).map((h, idx) => (
-                          <tr
-                            key={`${h.dateTime}-${idx}`}
-                            className="border-b border-slate-100 last:border-none dark:border-slate-800"
-                          >
-                            <td className="px-4 py-3.5 font-mono text-xs text-slate-600 tabular-nums dark:text-slate-300">
-                              {h.dateTime || 'N/A'}
-                            </td>
-                            <td className="px-4 py-3.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                              {h.note || 'Refill Order'}
-                            </td>
-                            <td className="px-4 py-3.5 text-sm text-slate-700 dark:text-slate-200">
-                              {formatUnitsLabel(h.roundQty, h.slimQty, h.items)}
-                            </td>
-                            <td className="px-4 py-3.5 font-mono text-sm font-semibold text-slate-900 tabular-nums dark:text-slate-100">
-                              {formatPeso(h.total)}
-                            </td>
-                            <td className="px-4 py-3.5">
-                              <span
-                                className={`inline-block rounded-md border px-2 py-0.5 text-xs font-semibold ${getBadgeStyle(
-                                  h.status
-                                )}`}
-                              >
-                                {h.status}
-                              </span>
-                            </td>
-                          </tr>
-                        ))
-                      )}
-                    </tbody>
-                  </table>
                 </div>
               </div>
             </section>
@@ -1065,34 +1055,13 @@ export function CustomerPortal({
                       New Order
                     </button>
                   </div>
-                  <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-                    <table className="w-full min-w-[660px] border-collapse text-left">
-                      <thead>
-                        <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-500 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-400">
-                          <th className="px-4 py-3">Date &amp; Time</th>
-                          <th className="px-4 py-3">Delivery / Method</th>
-                          <th className="px-4 py-3">Items</th>
-                          <th className="px-4 py-3">Total</th>
-                          <th className="px-4 py-3">Status</th>
-                          <th className="px-4 py-3 text-right">Action</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {myOrders.length === 0 ? (
-                          <tr>
-                            <td
-                              colSpan={6}
-                              className="px-4 py-8 text-center text-sm text-slate-500 dark:text-slate-400"
-                            >
-                              No online order requests placed yet.
-                            </td>
-                          </tr>
-                        ) : (
-                          renderOrderRequestsRows(myOrders)
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
+                  {myOrders.length === 0 ? (
+                    <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
+                      No online order requests placed yet.
+                    </div>
+                  ) : (
+                    renderOrderRequestCards(myOrders)
+                  )}
                 </div>
               )}
             </section>
@@ -1168,73 +1137,134 @@ export function CustomerPortal({
                 </span>
               </div>
 
-              <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-                <table className="w-full min-w-[680px] border-collapse text-left">
-                  <thead>
-                    <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-500 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-400">
-                      <th className="px-4 py-3">Date &amp; Time</th>
-                      <th className="px-4 py-3">Order / Activity</th>
-                      <th className="px-4 py-3">Gallons / Units</th>
-                      <th className="px-4 py-3">Amount</th>
-                      <th className="px-4 py-3">Status</th>
-                      <th className="px-4 py-3 text-right">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredHistory.length === 0 ? (
-                      <tr>
-                        <td
-                          colSpan={6}
-                          className="px-4 py-8 text-center text-sm text-slate-500 dark:text-slate-400"
-                        >
-                          {histSearch || histStatus !== 'all'
-                            ? 'No matching orders found.'
-                            : 'No order history yet.'}
-                        </td>
-                      </tr>
-                    ) : (
-                      filteredHistory.map((h, idx) => (
-                        <tr
-                          key={`${h.dateTime}-${idx}`}
-                          className="border-b border-slate-100 last:border-none dark:border-slate-800"
-                        >
-                          <td className="px-4 py-3.5 font-mono text-xs text-slate-600 tabular-nums dark:text-slate-300">
-                            {h.dateTime || 'N/A'}
-                          </td>
-                          <td className="px-4 py-3.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                            {h.note || 'Refill Order'}
-                          </td>
-                          <td className="px-4 py-3.5 text-sm text-slate-700 dark:text-slate-200">
-                            {formatUnitsLabel(h.roundQty, h.slimQty, h.items)}
-                          </td>
-                          <td className="px-4 py-3.5 font-mono text-sm font-semibold text-slate-900 tabular-nums dark:text-slate-100">
-                            {formatPeso(h.total)}
-                          </td>
-                          <td className="px-4 py-3.5">
-                            <span
-                              className={`inline-block rounded-md border px-2 py-0.5 text-xs font-semibold ${getBadgeStyle(
-                                h.status
-                              )}`}
-                            >
-                              {h.status}
+              {filteredHistory.length === 0 ? (
+                <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
+                  {histSearch || histStatus !== 'all'
+                    ? 'No matching orders found.'
+                    : 'No order history yet.'}
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {filteredHistory.map((h, idx) => (
+                    <div
+                      key={`${h.dateTime}-${idx}`}
+                      className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                            <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+                              <Clock className="h-3.5 w-3.5 text-slate-400" />
+                              {h.dateTime || 'N/A'}
                             </span>
-                          </td>
-                          <td className="px-4 py-3.5 text-right">
-                            <button
-                              type="button"
-                              onClick={() => handleReorder(h.roundQty, h.slimQty)}
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:border-blue-400 hover:text-blue-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 whitespace-nowrap"
-                            >
-                              <RotateCw className="h-3.5 w-3.5" />
-                              Order Again
-                            </button>
-                          </td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono font-semibold text-slate-800 tabular-nums">
+                              {formatPeso(h.total)}
+                            </span>
+                          </div>
+                          <div className="mt-1 text-sm font-semibold text-slate-900">
+                            {h.note || 'Refill Order'}
+                          </div>
+                          <div className="mt-0.5 text-xs text-slate-500">
+                            {formatUnitsLabel(h.roundQty, h.slimQty, h.items)}
+                          </div>
+                        </div>
+
+                        <span
+                          className={`inline-block rounded-md border px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0 ${getBadgeStyle(
+                            h.status
+                          )}`}
+                        >
+                          {h.status}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+
+          {section === 'cust-feedback' && (
+            <section>
+              <div className="mb-6">
+                <h2 className="text-2xl font-bold tracking-tight text-slate-900">
+                  Order Feedback
+                </h2>
+                <p className="mt-1 text-sm text-slate-500">
+                  Share your opinions and delivery experience for your completed orders
+                </p>
               </div>
+
+              {completedOrders.length === 0 ? (
+                <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
+                  You have no completed orders yet. Once an order is completed, you can leave feedback here.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {completedOrders.map((o) => (
+                    <div
+                      key={o.id}
+                      className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                            <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+                              <Clock className="h-3.5 w-3.5 text-slate-400" />
+                              {o.dateTime}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>{o.fulfillment}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono font-semibold text-slate-800 tabular-nums">
+                              {formatPeso(o.total)}
+                            </span>
+                          </div>
+                          <div className="mt-1 text-sm font-semibold text-slate-900">
+                            {formatUnitsLabel(o.roundQty, o.slimQty, o.items)}
+                          </div>
+                          {o.address && (
+                            <div className="mt-0.5 text-xs text-slate-500">{o.address}</div>
+                          )}
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => openFeedbackModal(o)}
+                          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-700 transition-colors hover:bg-blue-100 whitespace-nowrap shrink-0"
+                        >
+                          <MessageSquare className="h-3.5 w-3.5" />
+                          {o.feedbackRating ? 'Edit Feedback' : 'Give Feedback'}
+                        </button>
+                      </div>
+
+                      {o.feedbackRating ? (
+                        <div className="mt-3 rounded-lg border border-amber-200/80 bg-amber-50/70 px-3.5 py-2.5 text-xs text-amber-950">
+                          <div className="flex items-center gap-1 font-semibold">
+                            {[1, 2, 3, 4, 5].map((n) => (
+                              <Star
+                                key={n}
+                                className={`h-3.5 w-3.5 ${
+                                  n <= (o.feedbackRating || 0)
+                                    ? 'fill-amber-400 text-amber-500'
+                                    : 'text-slate-300'
+                                }`}
+                              />
+                            ))}
+                            <span className="ml-1.5">Your Feedback</span>
+                          </div>
+                          {o.feedbackComment && (
+                            <p className="mt-1 text-sm text-slate-700">{o.feedbackComment}</p>
+                          )}
+                        </div>
+                      ) : (
+                        <p className="mt-2.5 text-xs text-slate-400">No feedback submitted yet.</p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
             </section>
           )}
 
@@ -1245,7 +1275,7 @@ export function CustomerPortal({
                   My Profile &amp; Settings
                 </h2>
                 <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-                  Manage your account details, contact info, password, and display theme
+                  Manage your account details, contact info, and password
                 </p>
               </div>
 
@@ -1338,7 +1368,6 @@ export function CustomerPortal({
                         </label>
                         <input
                           type="password"
-                          required
                           value={currPass}
                           onChange={(e) => setCurrPass(e.target.value)}
                           placeholder="Enter current password"
@@ -1383,47 +1412,121 @@ export function CustomerPortal({
                       </button>
                     </form>
                   </div>
-
-                  <div className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
-                    <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
-                      Display Theme
-                    </h3>
-                    <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-                      Choose between White Mode and Dark Mode for your dashboard.
-                    </p>
-                    <div className="mt-4 grid grid-cols-2 gap-3">
-                      <button
-                        type="button"
-                        onClick={() => void handleThemeChange('light')}
-                        className={`flex items-center justify-center gap-2 rounded-lg border px-4 py-2.5 text-sm font-semibold transition-colors ${
-                          account.theme !== 'dark'
-                            ? 'border-blue-600 bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
-                            : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
-                        }`}
-                      >
-                        <Sun className="h-4 w-4 text-amber-500" />
-                        White Mode
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleThemeChange('dark')}
-                        className={`flex items-center justify-center gap-2 rounded-lg border px-4 py-2.5 text-sm font-semibold transition-colors ${
-                          account.theme === 'dark'
-                            ? 'border-blue-600 bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
-                            : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
-                        }`}
-                      >
-                        <Moon className="h-4 w-4 text-sky-500" />
-                        Dark Mode
-                      </button>
-                    </div>
-                  </div>
                 </div>
               </div>
             </section>
           )}
         </div>
       </main>
+
+      {feedbackOrder && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="feedback-modal-title"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3
+                  id="feedback-modal-title"
+                  className="text-lg font-bold text-slate-900 dark:text-slate-100"
+                >
+                  {feedbackOrder.feedbackRating ? 'Edit Order Feedback' : 'Give Feedback'}
+                </h3>
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  {feedbackOrder.dateTime} ·{' '}
+                  {formatUnitsLabel(
+                    feedbackOrder.roundQty,
+                    feedbackOrder.slimQty,
+                    feedbackOrder.items
+                  )}{' '}
+                  ({formatPeso(feedbackOrder.total)})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFeedbackOrder(null)}
+                aria-label="Close feedback dialog"
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitFeedback} className="mt-5 space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  Your Rating
+                </label>
+                <div className="mt-2 flex items-center gap-1.5">
+                  {[1, 2, 3, 4, 5].map((star) => (
+                    <button
+                      key={star}
+                      type="button"
+                      onClick={() => setFeedbackRating(star)}
+                      aria-label={`Rate ${star} out of 5 stars`}
+                      className="rounded-lg p-1.5 transition-transform hover:scale-105 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    >
+                      <Star
+                        className={`h-7 w-7 ${
+                          star <= feedbackRating
+                            ? 'fill-amber-400 text-amber-500'
+                            : 'text-slate-300 dark:text-slate-600'
+                        }`}
+                      />
+                    </button>
+                  ))}
+                  <span className="ml-2 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    {feedbackRating} / 5
+                  </span>
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="order-feedback-comment"
+                  className="block text-xs font-semibold text-slate-600 dark:text-slate-300"
+                >
+                  Opinions &amp; Experience
+                </label>
+                <textarea
+                  id="order-feedback-comment"
+                  required
+                  maxLength={500}
+                  rows={4}
+                  value={feedbackComment}
+                  onChange={(e) => setFeedbackComment(e.target.value)}
+                  placeholder="Tell us about the water quality, delivery speed, or service experience..."
+                  className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <div className="mt-1 text-right text-[11px] text-slate-400">
+                  {feedbackComment.length}/500
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setFeedbackOrder(null)}
+                  className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={feedbackBusy}
+                  className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+                >
+                  <Send className="h-4 w-4" />
+                  {feedbackBusy ? 'Submitting...' : 'Submit Feedback'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

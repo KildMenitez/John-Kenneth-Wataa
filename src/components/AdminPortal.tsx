@@ -23,6 +23,8 @@ import {
   Upload,
   Smartphone,
   ExternalLink,
+  Star,
+  MessageSquare,
 } from 'lucide-react';
 import {
   apiRequest,
@@ -30,6 +32,7 @@ import {
   formatPeso,
   PRICE_PER_GALLON,
 } from '../lib/api';
+import { getFreshIdToken } from '../lib/firebase';
 import type { ConfirmState } from './ToastAndConfirm';
 import type {
   ApkInfo,
@@ -44,6 +47,7 @@ type AdminSection =
   | 'pos'
   | 'admin-orders'
   | 'customers'
+  | 'admin-feedback'
   | 'johnken'
   | 'settings';
 
@@ -194,6 +198,13 @@ export function AdminPortal({
     return !q || c.name.toLowerCase().includes(q);
   });
 
+  const feedbackOrders = state.customerOrders.filter((o) => Boolean(o.feedbackRating));
+  const avgFeedbackRating =
+    feedbackOrders.length > 0
+      ? feedbackOrders.reduce((sum, o) => sum + (o.feedbackRating || 0), 0) /
+        feedbackOrders.length
+      : 0;
+
   const roundUnits = checkRound ? Math.max(0, qtyRound) : 0;
   const slimUnits = checkSlim ? Math.max(0, qtySlim) : 0;
   const posTotal = (roundUnits + slimUnits) * PRICE_PER_GALLON;
@@ -271,6 +282,32 @@ export function AdminPortal({
     }
 
     await execute();
+  }
+
+  function handleDeleteOrder(order: OnlineOrder) {
+    const isCompleted = order.status === 'Completed';
+    onRequestConfirm({
+      title: 'Delete Online Order',
+      message: isCompleted
+        ? `Delete completed order for ${order.customerName}? Recorded sales totals and transaction history will remain intact.`
+        : `Permanently delete this ${order.status.toLowerCase()} order for ${order.customerName}?`,
+      confirmLabel: 'Delete Order',
+      tone: 'danger',
+      onConfirm: async () => {
+        try {
+          await apiRequest('/api/orders/delete', {
+            method: 'POST',
+            token,
+            body: { orderId: order.id },
+          });
+          onBroadcastSync();
+          await onRefresh();
+          onNotify('success', `Deleted online order for ${order.customerName}.`);
+        } catch (err) {
+          onNotify('error', err instanceof Error ? err.message : 'Failed to delete order.');
+        }
+      },
+    });
   }
 
   function handleDeleteCustomer(name: string) {
@@ -402,6 +439,7 @@ export function AdminPortal({
         const start = chunkIndex * APK_CHUNK_SIZE;
         const end = Math.min(file.size, start + APK_CHUNK_SIZE);
         const slice = file.slice(start, end);
+        const freshToken = token.startsWith('jk.') ? token : (await getFreshIdToken()) || token;
 
         const chunkRes = await fetch(
           `/api/apk/upload/chunk?uploadId=${encodeURIComponent(
@@ -410,7 +448,7 @@ export function AdminPortal({
           {
             method: 'POST',
             headers: {
-              Authorization: `Bearer ${token}`,
+              Authorization: `Bearer ${freshToken}`,
               'Content-Type': 'application/octet-stream',
             },
             body: slice,
@@ -501,6 +539,26 @@ export function AdminPortal({
             <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
               {o.fulfillment} · Cash{o.note ? ` · Note: ${o.note}` : ''}
             </div>
+            {o.feedbackRating ? (
+              <div className="mt-1.5 rounded-md border border-amber-200/80 bg-amber-50/70 px-2.5 py-1.5 text-xs text-amber-950 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-100">
+                <div className="flex items-center gap-1 font-semibold">
+                  {[1, 2, 3, 4, 5].map((n) => (
+                    <Star
+                      key={n}
+                      className={`h-3 w-3 ${
+                        n <= (o.feedbackRating || 0)
+                          ? 'fill-amber-400 text-amber-500'
+                          : 'text-slate-300 dark:text-slate-600'
+                      }`}
+                    />
+                  ))}
+                  <span className="ml-1">Customer Feedback</span>
+                </div>
+                {o.feedbackComment && (
+                  <p className="mt-0.5 text-slate-700 dark:text-slate-200">{o.feedbackComment}</p>
+                )}
+              </div>
+            ) : null}
           </td>
           <td className="px-4 py-3.5 align-middle font-mono text-sm font-semibold text-slate-900 tabular-nums dark:text-slate-100">
             {formatPeso(o.total)}
@@ -515,35 +573,44 @@ export function AdminPortal({
             </span>
           </td>
           <td className="px-4 py-3.5 text-right align-middle">
-            {o.status === 'Pending' || o.status === 'Out for Delivery' ? (
-              <div className="flex flex-wrap items-center justify-end gap-1.5">
-                {o.status === 'Pending' && o.fulfillment === 'Delivery' && (
+            <div className="flex flex-wrap items-center justify-end gap-1.5">
+              {(o.status === 'Pending' || o.status === 'Out for Delivery') && (
+                <>
+                  {o.status === 'Pending' && o.fulfillment === 'Delivery' && (
+                    <button
+                      type="button"
+                      onClick={() => void updateOnlineOrderStatus(o, 'Out for Delivery')}
+                      className="rounded-md bg-sky-600 px-2.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-sky-700 whitespace-nowrap shrink-0"
+                    >
+                      Deliver
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => void updateOnlineOrderStatus(o, 'Out for Delivery')}
-                    className="rounded-md bg-sky-600 px-2.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-sky-700 whitespace-nowrap shrink-0"
+                    onClick={() => void updateOnlineOrderStatus(o, 'Completed')}
+                    className="rounded-md bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 whitespace-nowrap shrink-0"
                   >
-                    Deliver
+                    Complete
                   </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => void updateOnlineOrderStatus(o, 'Completed')}
-                  className="rounded-md bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 whitespace-nowrap shrink-0"
-                >
-                  Complete
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void updateOnlineOrderStatus(o, 'Cancelled')}
-                  className="rounded-md bg-red-50 px-2.5 py-1.5 text-xs font-semibold text-red-700 transition-colors hover:bg-red-100 whitespace-nowrap shrink-0 dark:bg-red-950/60 dark:text-red-300 dark:hover:bg-red-900/70"
-                >
-                  Cancel
-                </button>
-              </div>
-            ) : (
-              <span className="text-xs text-slate-400">No action</span>
-            )}
+                  <button
+                    type="button"
+                    onClick={() => void updateOnlineOrderStatus(o, 'Cancelled')}
+                    className="rounded-md bg-red-50 px-2.5 py-1.5 text-xs font-semibold text-red-700 transition-colors hover:bg-red-100 whitespace-nowrap shrink-0 dark:bg-red-950/60 dark:text-red-300 dark:hover:bg-red-900/70"
+                  >
+                    Cancel
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => handleDeleteOrder(o)}
+                aria-label={`Delete order for ${o.customerName}`}
+                className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-red-600 transition-colors hover:bg-red-50 whitespace-nowrap shrink-0 dark:border-red-800/70 dark:bg-slate-900 dark:text-red-300 dark:hover:bg-red-950/60"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Delete
+              </button>
+            </div>
           </td>
         </tr>
       );
@@ -655,6 +722,30 @@ export function AdminPortal({
           >
             <Users className="h-4 w-4 shrink-0" />
             <span>Customers</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigateTo('admin-feedback')}
+            className={`flex items-center gap-3 rounded-lg px-3.5 py-2.5 text-left text-sm font-medium transition-colors whitespace-nowrap ${
+              section === 'admin-feedback'
+                ? 'bg-blue-600 text-white'
+                : 'text-slate-600 hover:bg-blue-50 hover:text-blue-600'
+            }`}
+          >
+            <MessageSquare className="h-4 w-4 shrink-0" />
+            <span className="flex-1">Customer Feedback</span>
+            {feedbackOrders.length > 0 && (
+              <span
+                className={`rounded px-1.5 py-0.5 font-mono text-xs font-bold tabular-nums ${
+                  section === 'admin-feedback'
+                    ? 'bg-white/20 text-white'
+                    : 'bg-blue-100 text-blue-700'
+                }`}
+              >
+                {feedbackOrders.length}
+              </span>
+            )}
           </button>
 
           <button
@@ -1208,6 +1299,104 @@ export function AdminPortal({
                   </tbody>
                 </table>
               </div>
+            </section>
+          )}
+
+          {section === 'admin-feedback' && (
+            <section>
+              <div className="mb-6">
+                <h2 className="text-2xl font-bold tracking-tight text-slate-900">
+                  Customer Feedback
+                </h2>
+                <p className="mt-1 text-sm text-slate-500">
+                  Ratings and experience reviews submitted by customers for completed orders
+                </p>
+              </div>
+
+              <div className="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div className="rounded-xl border border-slate-200 bg-white p-5">
+                  <div className="text-xs font-medium text-slate-500">Total Reviews</div>
+                  <div className="mt-2 font-mono text-2xl font-bold text-slate-900 tabular-nums">
+                    {feedbackOrders.length}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white p-5">
+                  <div className="text-xs font-medium text-slate-500">Average Rating</div>
+                  <div className="mt-2 flex items-center gap-2 font-mono text-2xl font-bold text-slate-900 tabular-nums">
+                    <span>{feedbackOrders.length > 0 ? avgFeedbackRating.toFixed(1) : '—'}</span>
+                    {feedbackOrders.length > 0 && (
+                      <Star className="h-5 w-5 fill-amber-400 text-amber-500" />
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {feedbackOrders.length === 0 ? (
+                <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
+                  No customer feedback has been submitted yet.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {feedbackOrders.map((o) => {
+                    const unitParts: string[] = [];
+                    if (o.roundQty > 0) unitParts.push(`${o.roundQty} Round`);
+                    if (o.slimQty > 0) unitParts.push(`${o.slimQty} Slim`);
+
+                    return (
+                      <div
+                        key={o.id}
+                        className="rounded-xl border border-slate-200 bg-white p-5"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div>
+                            <div className="text-sm font-bold text-slate-900">
+                              {o.customerName}
+                            </div>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                              <span>
+                                {unitParts.join(', ')} ({o.items} units)
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span>{o.fulfillment}</span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono tabular-nums">
+                                {formatPeso(o.total)}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-col items-end gap-1">
+                            <div className="flex items-center gap-1">
+                              {[1, 2, 3, 4, 5].map((n) => (
+                                <Star
+                                  key={n}
+                                  className={`h-4 w-4 ${
+                                    n <= (o.feedbackRating || 0)
+                                      ? 'fill-amber-400 text-amber-500'
+                                      : 'text-slate-300'
+                                  }`}
+                                />
+                              ))}
+                              <span className="ml-1 font-mono text-xs font-semibold text-slate-700 tabular-nums">
+                                {o.feedbackRating}/5
+                              </span>
+                            </div>
+                            <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                              {o.feedbackAt || o.dateTime}
+                            </span>
+                          </div>
+                        </div>
+
+                        {o.feedbackComment && (
+                          <p className="mt-3 rounded-lg border border-slate-100 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-700">
+                            {o.feedbackComment}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </section>
           )}
 

@@ -1,3 +1,5 @@
+import { getFreshIdToken } from './firebase';
+
 export const PRICE_PER_GALLON = 20;
 
 export function formatPeso(amount: number): string {
@@ -13,8 +15,9 @@ export async function apiRequest<T>(
   } = {}
 ): Promise<T> {
   const headers: Record<string, string> = {};
-  if (options.token) {
-    headers['Authorization'] = `Bearer ${options.token}`;
+  const bearerToken = options.token ?? (await getFreshIdToken());
+  if (bearerToken) {
+    headers['Authorization'] = `Bearer ${bearerToken}`;
   }
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -39,10 +42,11 @@ export async function downloadAuthenticatedFile(
   token: string,
   fallbackFilename: string
 ): Promise<void> {
+  const bearerToken = (await getFreshIdToken()) || token;
   const res = await fetch(url, {
     method: 'GET',
     headers: {
-      Authorization: `Bearer ${token}`,
+      Authorization: `Bearer ${bearerToken}`,
     },
     cache: 'no-store',
   });

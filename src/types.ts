@@ -55,6 +55,9 @@ export interface OnlineOrder {
   time: string;
   dateTime: string;
   completedAt?: string;
+  feedbackRating?: number | null;
+  feedbackComment?: string | null;
+  feedbackAt?: string | null;
   timestamp: number;
 }
 

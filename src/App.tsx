@@ -10,6 +10,7 @@ import {
   type ToastMessage,
 } from './components/ToastAndConfirm';
 import { apiRequest } from './lib/api';
+import { getFreshIdToken, logOut, subscribeToAuth } from './lib/firebase';
 import type { PublicCustomerAccount, StationState, UserRole } from './types';
 
 const EMPTY_STATE: StationState = {
@@ -26,6 +27,7 @@ export default function App() {
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('download') === 'app';
 
+  const [authReady, setAuthReady] = useState(false);
   const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
   const [authRole, setAuthRole] = useState<UserRole | null>(null);
   const [authToken, setAuthToken] = useState<string | null>(null);
@@ -37,6 +39,8 @@ export default function App() {
 
   const lastRevRef = useRef(0);
   const syncChannelRef = useRef<BroadcastChannel | null>(null);
+  const authTokenRef = useRef<string | null>(null);
+  authTokenRef.current = authToken;
 
   const notify = useCallback((type: 'success' | 'error', text: string) => {
     setToast({ id: Date.now(), type, text });
@@ -61,17 +65,25 @@ export default function App() {
     void checkAuthStatus();
   }, [checkAuthStatus]);
 
+  const resolveActiveToken = useCallback(async (overrideToken?: string): Promise<string | null> => {
+    if (overrideToken) return overrideToken;
+    const current = authTokenRef.current;
+    if (current && current.startsWith('jk.')) return current;
+    return (await getFreshIdToken()) ?? current;
+  }, []);
+
   const syncFromServer = useCallback(
     async (force = false, overrideToken?: string) => {
-      const token = overrideToken ?? authToken;
-      if (!token) return;
+      const activeToken = await resolveActiveToken(overrideToken);
+      if (!activeToken) return;
       try {
         if (!force) {
-          const revRes = await apiRequest<{ rev: number }>('/api/rev', { token });
+          const revRes = await apiRequest<{ rev: number }>('/api/rev', { token: activeToken });
           if (revRes.rev === lastRevRef.current) return;
         }
-        const nextState = await apiRequest<StationState>('/api/state', { token });
+        const nextState = await apiRequest<StationState>('/api/state', { token: activeToken });
         lastRevRef.current = nextState.rev || 0;
+        setAuthToken(activeToken);
         setStationState(nextState);
         if (nextState.account) {
           setCustomerAccount(nextState.account);
@@ -80,8 +92,56 @@ export default function App() {
         // ignore transient polling failure
       }
     },
-    [authToken]
+    [resolveActiveToken]
   );
+
+  // Restore Firebase Google session if one exists on load
+  useEffect(() => {
+    if (isPhoneDownloadPage) {
+      setAuthReady(true);
+      return;
+    }
+
+    const unsubscribe = subscribeToAuth(async (firebaseUser) => {
+      if (!firebaseUser) {
+        if (!authTokenRef.current?.startsWith('jk.')) {
+          setAuthRole(null);
+          setAuthToken(null);
+          setCustomerAccount(null);
+          setStationState(EMPTY_STATE);
+        }
+        setAuthReady(true);
+        return;
+      }
+
+      if (authTokenRef.current?.startsWith('jk.')) {
+        setAuthReady(true);
+        return;
+      }
+
+      try {
+        const idToken = await firebaseUser.getIdToken();
+        const session = await apiRequest<{
+          ok: true;
+          role: UserRole;
+          needsAdminSetup: boolean;
+          account: PublicCustomerAccount;
+        }>('/api/auth/session', { token: idToken });
+        setNeedsAdminSetup(session.needsAdminSetup);
+        setAuthRole(session.role);
+        setAuthToken(idToken);
+        setCustomerAccount(session.role === 'customer' ? session.account : null);
+        lastRevRef.current = 0;
+        await syncFromServer(true, idToken);
+      } catch {
+        // Let user sign in normally
+      } finally {
+        setAuthReady(true);
+      }
+    });
+
+    return () => unsubscribe();
+  }, [isPhoneDownloadPage, syncFromServer]);
 
   const broadcastSync = useCallback(() => {
     try {
@@ -137,8 +197,13 @@ export default function App() {
     await syncFromServer(true, payload.token);
   }
 
-  function handleLogout() {
+  async function handleLogout() {
     document.documentElement.classList.remove('dark');
+    try {
+      await logOut();
+    } catch {
+      // ignore
+    }
     setAuthRole(null);
     setAuthToken(null);
     setCustomerAccount(null);
@@ -162,6 +227,12 @@ export default function App() {
     <>
       {isPhoneDownloadPage ? (
         <PhoneDownloadPage />
+      ) : !authReady ? (
+        <div className="min-h-screen bg-gradient-to-br from-blue-700 via-blue-600 to-sky-700 flex items-center justify-center">
+          <div className="rounded-xl bg-white/95 px-6 py-4 text-sm font-semibold text-slate-700 shadow-lg">
+            Loading station portal...
+          </div>
+        </div>
       ) : !authToken || !authRole ? (
         <AuthScreen
           needsAdminSetup={needsAdminSetup}
@@ -174,7 +245,7 @@ export default function App() {
           state={stationState}
           onRefresh={() => syncFromServer(true)}
           onBroadcastSync={broadcastSync}
-          onLogout={handleLogout}
+          onLogout={() => void handleLogout()}
           onNotify={notify}
           onRequestConfirm={setConfirmState}
         />
@@ -189,7 +260,7 @@ export default function App() {
           }}
           onRefresh={() => syncFromServer(true)}
           onBroadcastSync={broadcastSync}
-          onLogout={handleLogout}
+          onLogout={() => void handleLogout()}
           onNotify={notify}
           onRequestConfirm={setConfirmState}
         />
